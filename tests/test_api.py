@@ -1,4 +1,4 @@
-"""HTTP / 持久化 / 实测回填工作流自测（Flask test client + 临时 SQLite）。"""
+"""HTTP / 持久化 / 实钻刷新工作流自测（Flask test client + 临时 SQLite）。"""
 
 import json
 import os
@@ -9,7 +9,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import db  # noqa: E402
-from app.demo import DEMO_BOARD  # noqa: E402
+from app.demo import DEMO_WORKBENCH  # noqa: E402
 from app.server import create_app  # noqa: E402
 
 
@@ -38,148 +38,133 @@ class ApiCase(unittest.TestCase):
         self.assertTrue(r.get_json()["ok"])
         page = self.client.get("/")
         self.assertEqual(page.status_code, 200)
-        self.assertIn("限深工作台".encode("utf-8"), page.data)
+        self.assertIn("垫条摆放工作台".encode("utf-8"), page.data)
 
-    def test_create_demo_board_and_plan(self):
-        r = self.post_json("/api/demo/boards", {})
+    def test_create_demo_and_two_schemes(self):
+        r = self.post_json("/api/demo/workbenches", {})
         self.assertEqual(r.status_code, 201, r.data)
         data = r.get_json()
         self.assertTrue(data["feasible"])
-        board = data["board"]
-        self.assertEqual(len(board["strips"]), 4)
-        self.assertEqual(sum(len(s["holes"]) for s in board["strips"]), 8)
+        wb = data["workbench"]
+        self.assertEqual(len(wb["hardware"]), 4)
+        self.assertEqual(len(wb["holes"]), 8)
         plan = data["plan"]
         self.assertEqual(plan["status"], "active")
-        self.assertEqual(len(plan["combos"]), 4)
-        self.assertAlmostEqual(plan["min_residual_mm"], 4.0, places=6)
+        result = plan["result"]
+        sm, sf = result["scheme_max_each"], result["scheme_fixed"]
+        self.assertEqual(sm["total_drillable"], 8)
+        self.assertEqual(sm["moves"], 1)
+        self.assertEqual(sf["total_drillable"], 7)
+        self.assertEqual(sf["moves"], 0)
         # 列表接口可见
-        lst = self.client.get("/api/boards").get_json()["boards"]
+        lst = self.client.get("/api/workbenches").get_json()["workbenches"]
         self.assertEqual(len(lst), 1)
         self.assertEqual(lst[0]["latest_plan_status"], "active")
+        self.assertEqual(lst[0]["latest_max_total"], 8)
+        self.assertEqual(lst[0]["latest_fixed_total"], 7)
 
     def test_validation_errors_return_400(self):
         bad = {
-            "name": "坏板", "width_mm": 100, "height_mm": 100, "thickness_mm": 20,
-            "strips": [{"face": "front", "holes": [
-                {"x_mm": 10, "y_mm": 50, "diameter_mm": 40},   # 孔半径20 -> 出界
-                {"x_mm": 50, "y_mm": 50, "diameter_mm": 6}]}],
+            "name": "坏台", "width_mm": 100, "height_mm": 100, "batten_width_mm": 60,
+            "hardware": [], "holes": [],
         }
-        r = self.post_json("/api/boards", bad)
+        r = self.post_json("/api/workbenches", bad)
         self.assertEqual(r.status_code, 400)
         self.assertTrue(r.get_json()["errors"])
 
-        too_many = dict(DEMO_BOARD)
-        too_many["strips"] = [
-            {"face": "front", "holes": [
-                {"x_mm": 20 + i * 40, "y_mm": 100, "diameter_mm": 4},
-                {"x_mm": 20 + i * 40, "y_mm": 300, "diameter_mm": 4}]}
-            for i in range(17)]
-        r = self.post_json("/api/boards", too_many)
-        self.assertEqual(r.status_code, 400)
-        self.assertTrue(any("16" in e for e in r.get_json()["errors"]))
+        bad_hw = dict(DEMO_WORKBENCH)
+        bad_hw["hardware"] = [{"face": "front", "lo_mm": 900, "hi_mm": 1200}]
+        r2 = self.post_json("/api/workbenches", bad_hw)
+        self.assertEqual(r2.status_code, 400)
+        self.assertTrue(any("超出板宽" in e for e in r2.get_json()["errors"]))
 
-    def test_actual_backfill_monotonic_and_old_plan_retired(self):
-        created = self.post_json("/api/demo/boards", {}).get_json()
-        bid = created["board"]["id"]
-        first_hole = created["board"]["strips"][0]["holes"][0]
-        hid = first_hole["id"]
+    def test_drill_marks_and_refreshes_schemes_with_versioning(self):
+        created = self.post_json("/api/demo/workbenches", {}).get_json()
+        wid = created["workbench"]["id"]
+        # 登记正面孔4（id 对应正面第 4 个）
+        front_holes = [h for h in created["workbench"]["holes"] if h["face"] == "front"]
+        hid = next(h["id"] for h in front_holes if h["seq"] == 4)
 
-        # 首次回填 12mm
-        r = self.post_json(f"/api/holes/{hid}/actual", {"depth_mm": 12})
+        r = self.post_json(f"/api/holes/{hid}/drilled", {})
         self.assertEqual(r.status_code, 200, r.data)
         data = r.get_json()
-        self.assertTrue(data["actual_saved"])
-        self.assertTrue(data["feasible"])
-        board = data["board"]
-        hole = next(h for s in board["strips"] for h in s["holes"] if h["id"] == hid)
-        self.assertEqual(hole["actual_depth_mm"], 12.0)
-        # 版本历史：最新 v2 active(actual_replan)，v1 已停用
+        self.assertFalse(data["already_drilled"])
+        wb = data["workbench"]
+        hole = next(h for h in wb["holes"] if h["id"] == hid)
+        self.assertTrue(hole["drilled"])
+        self.assertIsNotNone(hole["drilled_at"])
+        # 方案一正面可钻少 1：4 -> 3
+        sm = data["plan"]["result"]["scheme_max_each"]
+        self.assertEqual(sm["rounds"]["front"]["drillable_count"], 3)
+        self.assertNotIn(4, sm["rounds"]["front"]["drillable_holes"])
+        # 版本：v2 active(drilled)，v1 retired
         statuses = [(p["version"], p["status"], p["source"], p["retired_reason"])
-                    for p in board["plans"]]
-        self.assertIn((2, "active", "actual_replan", ""), statuses)
-        self.assertIn((1, "retired", "demo", "actual_updated"), statuses)
+                    for p in wb["plans"]]
+        self.assertIn((2, "active", "drilled", ""), statuses)
+        self.assertIn((1, "retired", "demo", "replan:drilled"), statuses)
 
-        # 回退到更浅深度 -> 409，原值保留
-        r2 = self.post_json(f"/api/holes/{hid}/actual", {"depth_mm": 10})
-        self.assertEqual(r2.status_code, 409)
-        self.assertEqual(r2.get_json()["code"], "ACTUAL_NOT_DEEPER")
-        detail = self.client.get(f"/api/boards/{bid}").get_json()["board"]
-        hole2 = next(h for s in detail["strips"] for h in s["holes"] if h["id"] == hid)
-        self.assertEqual(hole2["actual_depth_mm"], 12.0)
+        # 重复登记幂等
+        r2 = self.post_json(f"/api/holes/{hid}/drilled", {})
+        self.assertEqual(r2.status_code, 200)
+        self.assertTrue(r2.get_json()["already_drilled"])
 
-        # 同值重复回填允许（幂等记录）
-        r3 = self.post_json(f"/api/holes/{hid}/actual", {"depth_mm": 12})
-        self.assertEqual(r3.status_code, 200, r3.data)
+        # 不存在的孔
+        r3 = self.post_json("/api/holes/999999/drilled", {})
+        self.assertEqual(r3.status_code, 404)
 
-        # 非法深度
-        r4 = self.post_json(f"/api/holes/{hid}/actual", {"depth_mm": -3})
-        self.assertEqual(r4.status_code, 400)
+    def test_add_and_delete_hardware_and_hole_replan(self):
+        created = self.post_json("/api/demo/workbenches", {}).get_json()
+        wid = created["workbench"]["id"]
 
-    def test_actual_that_makes_plan_infeasible_still_saved(self):
-        created = self.post_json("/api/demo/boards", {}).get_json()
-        bid = created["board"]["id"]
-        hid = created["board"]["strips"][0]["holes"][0]["id"]  # 与背面孔重合的 d8 孔
-        r = self.post_json(f"/api/holes/{hid}/actual", {"depth_mm": 20})
-        self.assertEqual(r.status_code, 200)
-        data = r.get_json()
-        self.assertFalse(data["feasible"])
-        self.assertTrue(data["actual_saved"])
-        self.assertIn("排不出", data["message"])
+        new_hw = {"face": "front", "lo_mm": 300, "hi_mm": 360}
+        r = self.post_json(f"/api/workbenches/{wid}/hardware", new_hw)
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual(len(r.get_json()["workbench"]["hardware"]), 5)
 
-        detail = self.client.get(f"/api/boards/{bid}").get_json()["board"]
-        hole = next(h for s in detail["strips"] for h in s["holes"] if h["id"] == hid)
-        self.assertEqual(hole["actual_depth_mm"], 20.0)  # 实测照存
-        self.assertEqual(detail["plan"]["status"], "infeasible")
-        # 旧的演示方案已停用
-        self.assertTrue(any(p["status"] == "retired" for p in detail["plans"]))
-        # 无解原因可经单版本接口读取
-        pid = detail["plan"]["id"]
-        pr = self.client.get(f"/api/plans/{pid}").get_json()["plan"]
-        self.assertFalse(pr["report"])
-        self.assertTrue(pr["diagnostics"])
-
-    def test_evaluate_manual_choice_changes_residual(self):
-        created = self.post_json("/api/demo/boards", {}).get_json()
-        bid = created["board"]["id"]
-        combos = created["plan"]["combos"]
-        choices_a = {str(sc["strip_id"]): 0 for sc in combos}
-        r = self.post_json(f"/api/boards/{bid}/evaluate", {"choices": choices_a})
-        self.assertEqual(r.status_code, 200, r.data)
-        rep_a = r.get_json()["report"]
-        self.assertAlmostEqual(rep_a["min_residual_mm"], 4.0)
-
-        choices_b = dict(choices_a)
-        choices_b[str(combos[0]["strip_id"])] = 1  # 挂条1 改加深
-        r2 = self.post_json(f"/api/boards/{bid}/evaluate", {"choices": choices_b})
-        rep_b = r2.get_json()["report"]
-        # 挂条1 两孔 12 -> 18；与挂条2 重合对 18+12=30 > T28 -> 非正
-        self.assertFalse(rep_b["feasible"])
-        self.assertLess(rep_b["min_residual_mm"], rep_a["min_residual_mm"])
-
-    def test_regenerate_and_add_and_delete_strip(self):
-        created = self.post_json("/api/demo/boards", {}).get_json()
-        bid = created["board"]["id"]
-        r = self.client.post(f"/api/boards/{bid}/plans")
-        self.assertEqual(r.status_code, 200)
-        self.assertTrue(r.get_json()["feasible"])
-
-        new_strip = {"face": "front", "label": "新增挂条", "holes": [
-            {"x_mm": 600, "y_mm": 120, "diameter_mm": 5},
-            {"x_mm": 600, "y_mm": 700, "diameter_mm": 5}]}
-        r2 = self.post_json(f"/api/boards/{bid}/strips", new_strip)
+        new_hole = {"face": "back", "x_mm": 480, "y_mm": 200, "diameter_mm": 8}
+        r2 = self.post_json(f"/api/workbenches/{wid}/holes", new_hole)
         self.assertEqual(r2.status_code, 201, r2.data)
-        detail = r2.get_json()["board"]
-        self.assertEqual(len(detail["strips"]), 5)
+        self.assertEqual(len(r2.get_json()["workbench"]["holes"]), 9)
 
-        sid = detail["strips"][-1]["id"]
-        r3 = self.client.delete(f"/api/strips/{sid}")
-        self.assertEqual(r3.status_code, 200)
-        detail2 = self.client.get(f"/api/boards/{bid}").get_json()["board"]
-        self.assertEqual(len(detail2["strips"]), 4)
+        # 非法五金被 400
+        bad = self.post_json(f"/api/workbenches/{wid}/hardware",
+                             {"face": "front", "lo_mm": 500, "hi_mm": 400})
+        self.assertEqual(bad.status_code, 400)
 
-        r4 = self.client.delete(f"/api/boards/{bid}")
-        self.assertEqual(r4.status_code, 200)
-        self.assertEqual(self.client.get(f"/api/boards/{bid}").status_code, 404)
+        detail = self.client.get(f"/api/workbenches/{wid}").get_json()["workbench"]
+        hw_id = detail["hardware"][-1]["id"]
+        hole_id = detail["holes"][-1]["id"]
+        self.assertEqual(self.client.delete(f"/api/hardware/{hw_id}").status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/holes/{hole_id}").status_code, 200)
+        detail2 = self.client.get(f"/api/workbenches/{wid}").get_json()["workbench"]
+        self.assertEqual(len(detail2["hardware"]), 4)
+        self.assertEqual(len(detail2["holes"]), 8)
+
+    def test_update_dims_and_delete_workbench(self):
+        created = self.post_json("/api/demo/workbenches", {}).get_json()
+        wid = created["workbench"]["id"]
+        r = self.client.patch(f"/api/workbenches/{wid}",
+                              json={"batten_width_mm": 80})
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(r.get_json()["workbench"]["batten_width_mm"], 80.0)
+
+        # 改成放不下两根垫条 -> 400
+        r2 = self.client.patch(f"/api/workbenches/{wid}",
+                               json={"batten_width_mm": 600})
+        self.assertEqual(r2.status_code, 400)
+
+        self.assertEqual(self.client.delete(f"/api/workbenches/{wid}").status_code, 200)
+        self.assertEqual(self.client.get(f"/api/workbenches/{wid}").status_code, 404)
+
+    def test_plan_snapshot_endpoint(self):
+        created = self.post_json("/api/demo/workbenches", {}).get_json()
+        pid = created["plan"]["id"]
+        r = self.client.get(f"/api/plans/{pid}")
+        self.assertEqual(r.status_code, 200)
+        result = r.get_json()["plan"]["result"]
+        self.assertIn("scheme_max_each", result)
+        self.assertIn("scheme_fixed", result)
+        self.assertEqual(self.client.get("/api/plans/999999").status_code, 404)
 
     def test_persistence_across_app_instances(self):
         tmp = tempfile.TemporaryDirectory()
@@ -190,18 +175,17 @@ class ApiCase(unittest.TestCase):
             db.init_db(path)
             app1 = create_app()
             c1 = app1.test_client()
-            r = c1.post("/api/demo/boards", data=json.dumps({}),
+            r = c1.post("/api/demo/workbenches", data=json.dumps({}),
                         content_type="application/json")
             self.assertEqual(r.status_code, 201)
-            bid = r.get_json()["board"]["id"]
+            wid = r.get_json()["workbench"]["id"]
 
-            # 模拟容器重启：新应用实例、同一数据库文件
             app2 = create_app()
             c2 = app2.test_client()
-            lst = c2.get("/api/boards").get_json()["boards"]
-            self.assertTrue(any(b["id"] == bid for b in lst))
-            detail = c2.get(f"/api/boards/{bid}").get_json()["board"]
-            self.assertEqual(len(detail["strips"]), 4)
+            lst = c2.get("/api/workbenches").get_json()["workbenches"]
+            self.assertTrue(any(b["id"] == wid for b in lst))
+            detail = c2.get(f"/api/workbenches/{wid}").get_json()["workbench"]
+            self.assertEqual(len(detail["holes"]), 8)
             self.assertIsNotNone(detail["plan"])
         finally:
             db.DB_PATH = old

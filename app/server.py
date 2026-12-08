@@ -1,6 +1,6 @@
-"""Flask 应用：页面路由 + JSON API。
+"""Flask 应用：页面路由 + JSON API（垫条摆放工作台）。
 
-启动（本地自测）：
+本地启动：
     PYTHONPATH=/tmp/pylibs python3 -m app.server
 容器内由 gunicorn 加载 ``app.server:create_app``。
 """
@@ -14,15 +14,9 @@ from typing import Any
 from flask import Flask, jsonify, render_template, request
 
 from . import db, engine
-from .demo import DEMO_BOARD
+from .demo import DEMO_WORKBENCH
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-
-
-def _depth_from_body(data: dict[str, Any]) -> tuple[float | None, list[str]]:
-    errors: list[str] = []
-    depth = engine.as_number(data.get("depth_mm"), "实钻深度", errors, max_value=100000)
-    return depth, errors
 
 
 def create_app() -> Flask:
@@ -31,11 +25,18 @@ def create_app() -> Flask:
         template_folder=str(PROJECT_ROOT / "templates"),
         static_folder=str(PROJECT_ROOT / "static"),
     )
-    app.config["JSON_AS_ASCII"] = False  # 兼容旧配置项
     app.json.ensure_ascii = False
 
     db.init_db()
     app.teardown_appcontext(db.close_db)
+
+    def replan(conn, wid: int, source: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """停用当前生效方案 → 重新计算 → 写入新版本，返回 (result, plan)。"""
+        db.retire_active_plans(conn, wid, reason="replan:" + source)
+        wb = db.load_workbench(conn, wid)
+        result = engine.plan_workbench(db.to_engine_payload(wb))  # type: ignore[arg-type]
+        plan = db.insert_plan(conn, wid, result, source=source)
+        return result, plan
 
     # ------------------------------------------------------------------ page
     @app.get("/")
@@ -44,173 +45,165 @@ def create_app() -> Flask:
 
     @app.get("/api/health")
     def health():
-        return jsonify(ok=True, service="board-depth", version="1.0.0",
+        return jsonify(ok=True, service="batten-workbench", version="1.0.0",
                        db_path=db.DB_PATH)
 
-    # ---------------------------------------------------------------- boards
-    @app.get("/api/boards")
-    def list_boards():
+    # ----------------------------------------------------------- workbenches
+    @app.get("/api/workbenches")
+    def list_workbenches():
         conn = db.get_db()
-        return jsonify(ok=True, boards=db.list_boards(conn))
+        return jsonify(ok=True, workbenches=db.list_workbenches(conn))
 
-    @app.post("/api/boards")
-    def create_board():
-        data = request.get_json(silent=True) or {}
-        errors = engine.validate_board_payload(data)
+    def _validate_payload_or_400(payload: dict[str, Any]):
+        errors = engine.validate_workbench_payload(payload)
         if errors:
-            return jsonify(ok=False, error="录入校验未通过", errors=errors), 400
+            return (jsonify(ok=False, error="录入校验未通过", errors=errors), 400)
+        return None
 
+    @app.post("/api/workbenches")
+    def create_workbench():
+        data = request.get_json(silent=True) or {}
+        bad = _validate_payload_or_400(data)
+        if bad is not None:
+            return bad
         conn = db.get_db()
-        board_id = db.create_board(conn, data)
-        board = db.load_board(conn, board_id)
-        result = engine.plan_board(board)  # type: ignore[arg-type]
-        plan = db.insert_plan(conn, board_id, result, source="create")
-        detail = db.board_detail(conn, board_id)
-        return jsonify(ok=result["feasible"], feasible=result["feasible"],
-                       message=result["message"], plan=plan, board=detail), 201
+        wid = db.create_workbench(conn, data)
+        result, plan = replan(conn, wid, source="create")
+        detail = db.workbench_detail(conn, wid)
+        return jsonify(ok=True, feasible=result["feasible"],
+                       message=result["message"], plan=plan, workbench=detail), 201
 
-    @app.post("/api/demo/boards")
-    def create_demo_board():
+    @app.post("/api/demo/workbenches")
+    def create_demo_workbench():
         conn = db.get_db()
-        errors = engine.validate_board_payload(DEMO_BOARD)
+        errors = engine.validate_workbench_payload(DEMO_WORKBENCH)
         if errors:  # 演示数据本身必须合法
             return jsonify(ok=False, error="演示数据校验失败", errors=errors), 500
-        board_id = db.create_board(conn, DEMO_BOARD)
-        board = db.load_board(conn, board_id)
-        result = engine.plan_board(board)  # type: ignore[arg-type]
-        plan = db.insert_plan(conn, board_id, result, source="demo")
-        detail = db.board_detail(conn, board_id)
-        return jsonify(ok=result["feasible"], feasible=result["feasible"],
-                       message=result["message"], plan=plan, board=detail), 201
+        wid = db.create_workbench(conn, DEMO_WORKBENCH)
+        result, plan = replan(conn, wid, source="demo")
+        detail = db.workbench_detail(conn, wid)
+        return jsonify(ok=True, feasible=result["feasible"],
+                       message=result["message"], plan=plan, workbench=detail), 201
 
-    @app.get("/api/boards/<int:board_id>")
-    def get_board(board_id: int):
+    @app.get("/api/workbenches/<int:wid>")
+    def get_workbench(wid: int):
         conn = db.get_db()
-        detail = db.board_detail(conn, board_id)
+        detail = db.workbench_detail(conn, wid)
         if detail is None:
-            return jsonify(ok=False, error="展板不存在"), 404
-        return jsonify(ok=True, board=detail)
+            return jsonify(ok=False, error="工作台不存在"), 404
+        return jsonify(ok=True, workbench=detail)
 
-    @app.delete("/api/boards/<int:board_id>")
-    def delete_board(board_id: int):
+    @app.delete("/api/workbenches/<int:wid>")
+    def delete_workbench(wid: int):
         conn = db.get_db()
-        if db.load_board(conn, board_id) is None:
-            return jsonify(ok=False, error="展板不存在"), 404
-        db.delete_board(conn, board_id)
+        if db.load_workbench(conn, wid) is None:
+            return jsonify(ok=False, error="工作台不存在"), 404
+        db.delete_workbench(conn, wid)
         return jsonify(ok=True)
 
-    @app.patch("/api/boards/<int:board_id>")
-    def update_board(board_id: int):
+    @app.patch("/api/workbenches/<int:wid>")
+    def update_workbench(wid: int):
         data = request.get_json(silent=True) or {}
         conn = db.get_db()
-        board = db.load_board(conn, board_id)
-        if board is None:
-            return jsonify(ok=False, error="展板不存在"), 404
-
+        wb = db.load_workbench(conn, wid)
+        if wb is None:
+            return jsonify(ok=False, error="工作台不存在"), 404
         patch: dict[str, Any] = {}
-        for key in ("name", "width_mm", "height_mm", "thickness_mm"):
+        for key in ("name", "width_mm", "height_mm", "batten_width_mm"):
             if key in data:
                 patch[key] = data[key]
-        candidate = dict(board)
+        candidate = dict(db.to_engine_payload(wb))
         candidate.update({k: v for k, v in patch.items() if k != "name"})
         if "name" in patch:
             candidate["name"] = patch["name"]
-        errors = engine.validate_board_payload(candidate)
-        if errors:
-            return jsonify(ok=False, error="修改后的数据校验未通过", errors=errors), 400
+        bad = _validate_payload_or_400(candidate)
+        if bad is not None:
+            return bad
+        db.update_workbench(conn, wid, patch)
+        result, plan = replan(conn, wid, source="update")
+        detail = db.workbench_detail(conn, wid)
+        return jsonify(ok=True, feasible=result["feasible"],
+                       message=result["message"], plan=plan, workbench=detail)
 
-        db.update_board_dims(conn, board_id, patch)
-        db.retire_active_plans(conn, board_id, reason="board_updated")
-        updated = db.load_board(conn, board_id)
-        result = engine.plan_board(updated)  # type: ignore[arg-type]
-        plan = db.insert_plan(conn, board_id, result, source="regenerate")
-        detail = db.board_detail(conn, board_id)
-        return jsonify(ok=result["feasible"], feasible=result["feasible"],
-                       message=result["message"], plan=plan, board=detail)
-
-    # ---------------------------------------------------------------- strips
-    @app.post("/api/boards/<int:board_id>/strips")
-    def add_strip(board_id: int):
-        strip = request.get_json(silent=True) or {}
+    # -------------------------------------------------------------- hardware
+    @app.post("/api/workbenches/<int:wid>/hardware")
+    def add_hardware(wid: int):
+        hw = request.get_json(silent=True) or {}
         conn = db.get_db()
-        board = db.load_board(conn, board_id)
-        if board is None:
-            return jsonify(ok=False, error="展板不存在"), 404
-        if len(board["strips"]) >= engine.MAX_STRIPS:
-            return jsonify(ok=False,
-                           error=f"每块展板最多 {engine.MAX_STRIPS} 根挂条"), 400
+        wb = db.load_workbench(conn, wid)
+        if wb is None:
+            return jsonify(ok=False, error="工作台不存在"), 404
+        candidate = dict(db.to_engine_payload(wb))
+        candidate["hardware"] = candidate["hardware"] + [hw]
+        bad = _validate_payload_or_400(candidate)
+        if bad is not None:
+            return bad
+        db.add_hardware(conn, wid, hw)
+        result, plan = replan(conn, wid, source="hardware_change")
+        detail = db.workbench_detail(conn, wid)
+        return jsonify(ok=True, feasible=result["feasible"],
+                       message=result["message"], plan=plan, workbench=detail), 201
 
-        candidate = {
-            "width_mm": board["width_mm"],
-            "height_mm": board["height_mm"],
-            "thickness_mm": board["thickness_mm"],
-            "strips": board["strips"] + [strip],
-        }
-        errors = engine.validate_board_payload(candidate)
-        if errors:
-            return jsonify(ok=False, error="挂条校验未通过", errors=errors), 400
-
-        db.add_strip(conn, board_id, strip)
-        db.retire_active_plans(conn, board_id, reason="strips_changed")
-        updated = db.load_board(conn, board_id)
-        result = engine.plan_board(updated)  # type: ignore[arg-type]
-        plan = db.insert_plan(conn, board_id, result, source="regenerate")
-        detail = db.board_detail(conn, board_id)
-        return jsonify(ok=result["feasible"], feasible=result["feasible"],
-                       message=result["message"], plan=plan, board=detail), 201
-
-    @app.delete("/api/strips/<int:strip_id>")
-    def remove_strip(strip_id: int):
+    @app.delete("/api/hardware/<int:hardware_id>")
+    def remove_hardware(hardware_id: int):
         conn = db.get_db()
-        board_id = db.delete_strip(conn, strip_id)
-        if board_id is None:
-            return jsonify(ok=False, error="挂条不存在"), 404
-        db.retire_active_plans(conn, board_id, reason="strips_changed")
-        board = db.load_board(conn, board_id)
-        result = engine.plan_board(board)  # type: ignore[arg-type]
-        plan = db.insert_plan(conn, board_id, result, source="regenerate")
-        detail = db.board_detail(conn, board_id)
-        return jsonify(ok=result["feasible"], feasible=result["feasible"],
-                       message=result["message"], plan=plan, board=detail)
+        wid = db.delete_hardware(conn, hardware_id)
+        if wid is None:
+            return jsonify(ok=False, error="五金记录不存在"), 404
+        result, plan = replan(conn, wid, source="hardware_change")
+        detail = db.workbench_detail(conn, wid)
+        return jsonify(ok=True, feasible=result["feasible"],
+                       message=result["message"], plan=plan, workbench=detail)
 
-    # ---------------------------------------------------------------- actuals
-    @app.post("/api/holes/<int:hole_id>/actual")
-    def backfill_actual(hole_id: int):
-        data = request.get_json(silent=True) or {}
-        depth, errors = _depth_from_body(data)
-        if errors:
-            return jsonify(ok=False, error="实钻深度无效", errors=errors), 400
+    # ----------------------------------------------------------------- holes
+    @app.post("/api/workbenches/<int:wid>/holes")
+    def add_hole(wid: int):
+        hole = request.get_json(silent=True) or {}
+        conn = db.get_db()
+        wb = db.load_workbench(conn, wid)
+        if wb is None:
+            return jsonify(ok=False, error="工作台不存在"), 404
+        candidate = dict(db.to_engine_payload(wb))
+        candidate["holes"] = candidate["holes"] + [hole]
+        bad = _validate_payload_or_400(candidate)
+        if bad is not None:
+            return bad
+        db.add_hole(conn, wid, hole)
+        result, plan = replan(conn, wid, source="hole_change")
+        detail = db.workbench_detail(conn, wid)
+        return jsonify(ok=True, feasible=result["feasible"],
+                       message=result["message"], plan=plan, workbench=detail), 201
 
+    @app.delete("/api/holes/<int:hole_id>")
+    def remove_hole(hole_id: int):
+        conn = db.get_db()
+        wid = db.delete_hole(conn, hole_id)
+        if wid is None:
+            return jsonify(ok=False, error="孔不存在"), 404
+        result, plan = replan(conn, wid, source="hole_change")
+        detail = db.workbench_detail(conn, wid)
+        return jsonify(ok=True, feasible=result["feasible"],
+                       message=result["message"], plan=plan, workbench=detail)
+
+    @app.post("/api/holes/<int:hole_id>/drilled")
+    def mark_drilled(hole_id: int):
+        """回填实钻：标记该孔已钻（幂等），并按余孔刷新两套摆法。"""
+        body = request.get_json(silent=True) or {}
         conn = db.get_db()
         hole = db.get_hole(conn, hole_id)
         if hole is None:
             return jsonify(ok=False, error="孔不存在"), 404
-
-        status, old = db.record_actual_depth(
-            conn, hole_id, depth, note=str(data.get("note", "") or "")
-        )
-        if status == "not_deeper":
-            return jsonify(
-                ok=False, code="ACTUAL_NOT_DEEPER",
-                error=f"实钻记录只能加深：该孔已回填 {old:g} mm，"
-                      f"不能改为 {depth:g} mm。",
-                current_actual_depth_mm=old,
-            ), 409
-
-        board_id = int(hole["board_id"])
-        # 实测一更新：立即停用旧方案表，再按实测下界重排
-        db.retire_active_plans(conn, board_id, reason="actual_updated")
-        board = db.load_board(conn, board_id)
-        result = engine.plan_board(board)  # type: ignore[arg-type]
-        plan = db.insert_plan(conn, board_id, result, source="actual_replan")
-        detail = db.board_detail(conn, board_id)
+        status = db.mark_hole_drilled(conn, hole_id, note=str(body.get("note", "") or ""))
+        wid = int(hole["workbench_id"])
+        result, plan = replan(conn, wid, source="drilled")
+        detail = db.workbench_detail(conn, wid)
         return jsonify(
-            ok=result["feasible"], feasible=result["feasible"],
-            message=result["message"], plan=plan, board=detail,
-            actual_saved=True, actual_depth_mm=depth,
+            ok=True, feasible=result["feasible"], message=result["message"],
+            plan=plan, workbench=detail,
+            already_drilled=(status == "already"),
         )
 
-    # ---------------------------------------------------------------- plans
+    # ----------------------------------------------------------------- plans
     @app.get("/api/plans/<int:plan_id>")
     def get_plan(plan_id: int):
         conn = db.get_db()
@@ -219,49 +212,15 @@ def create_app() -> Flask:
             return jsonify(ok=False, error="方案版本不存在"), 404
         return jsonify(ok=True, plan=plan)
 
-    @app.post("/api/boards/<int:board_id>/plans")
-    def regenerate_plan(board_id: int):
+    @app.post("/api/workbenches/<int:wid>/plans")
+    def regenerate_plan(wid: int):
         conn = db.get_db()
-        board = db.load_board(conn, board_id)
-        if board is None:
-            return jsonify(ok=False, error="展板不存在"), 404
-        db.retire_active_plans(conn, board_id, reason="manual_regenerate")
-        result = engine.plan_board(board)  # type: ignore[arg-type]
-        plan = db.insert_plan(conn, board_id, result, source="generate")
-        detail = db.board_detail(conn, board_id)
-        return jsonify(ok=result["feasible"], feasible=result["feasible"],
-                       message=result["message"], plan=plan, board=detail)
-
-    @app.post("/api/boards/<int:board_id>/evaluate")
-    def evaluate_choice(board_id: int):
-        """按用户在页面上手动勾选的选组做一次即时余厚评估（不落库）。"""
-        data = request.get_json(silent=True) or {}
-        conn = db.get_db()
-        board = db.load_board(conn, board_id)
-        if board is None:
-            return jsonify(ok=False, error="展板不存在"), 404
-        combos = engine.build_combos(board)
-        if not combos:
-            return jsonify(ok=False, error="尚未添加挂条"), 400
-
-        raw_choice = data.get("choices") or {}
-        if not isinstance(raw_choice, dict):
-            return jsonify(ok=False, error="choices 必须是 {strip_id: combo_index}"), 400
-        valid_ids = {str(sc["strip_id"]) for sc in combos}
-        choice: dict[str, int] = {}
-        for key, value in raw_choice.items():
-            if str(key) not in valid_ids:
-                return jsonify(ok=False, error=f"未知挂条 id：{key}"), 400
-            try:
-                idx = int(value)
-            except (TypeError, ValueError):
-                return jsonify(ok=False, error=f"搭配序号必须是 0 或 1（{key}）"), 400
-            if idx not in (0, 1):
-                return jsonify(ok=False, error=f"搭配序号只能是 0 或 1（{key}）"), 400
-            choice[str(key)] = idx
-
-        report = engine.evaluate_selection(board, combos, choice)
-        return jsonify(ok=True, report=report, combos=combos, choice=choice)
+        if db.load_workbench(conn, wid) is None:
+            return jsonify(ok=False, error="工作台不存在"), 404
+        result, plan = replan(conn, wid, source="manual_regenerate")
+        detail = db.workbench_detail(conn, wid)
+        return jsonify(ok=True, feasible=result["feasible"],
+                       message=result["message"], plan=plan, workbench=detail)
 
     @app.errorhandler(404)
     def not_found(_err):

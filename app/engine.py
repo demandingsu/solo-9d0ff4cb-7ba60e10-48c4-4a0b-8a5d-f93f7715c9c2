@@ -1,40 +1,47 @@
-"""展板双面挂条限深规划核心（纯函数，不依赖 Flask / 数据库）。
+"""展板翻面钻孔 · 垫条摆放规划核心（纯函数，不依赖 Flask / 数据库）。
 
-坐标与几何约定
+题意与坐标约定
 --------------
-* 尺寸单位全部为毫米(mm)。
-* 每一面的孔心都从「该面朝向观察者时所见的左上角」量起：x 向右、y 向下。
-* 板沿竖直边翻面（绕竖直轴翻转 180°，上下方向不变）。因此背面量得的
-  孔心 ``(xb, yb)`` 映射到正面基准坐标系为 ``(W - xb, yb)``。
-* 同面任意两孔的孔口圆盘不得相交；正反面孔口投影相交时，重叠区余厚为
-  ``T - d_front - d_back``，其余孔下余厚为 ``T - d``。
+* 单位全部为毫米(mm)。板宽 ``W``、两根垫条等宽 ``b``；垫条沿板高方向通长摆放，
+  因此本问题只关心**横向区间**。
+* 板沿竖直边翻面，两次摆放都把板左缘对准台面同一条线。关键事实：每面的横向量
+  都「从该面所见的左边量起」，而翻面只是把板绕竖轴转 180°——该面所见左缘在两次
+  摆放中都对准台面同一条基准线，所以**两面各自的所见左缘坐标在台面坐标系里天然
+  重合**，五金范围与孔位范围无需做 ``W - x`` 镜像即可直接比较。
+* 左垫条区间 ``[l, l+b]`` 必须整体落在左半区（``l+b <= W/2``，可压中线、可贴板
+  左缘）；右垫条区间 ``[r, r+b]`` 整体落在右半区（``r >= W/2``，可贴板右缘）。
+* 垫条可以与朝下面凸出五金**贴边**，但不得与其发生严格内部重叠；即允许
+  ``l+b == 五金左缘`` 或 ``l == 五金右缘``。
+* 某面朝上（被钻）时，只有**孔口整个落在两根垫条内沿之间**
+  （``l+b <= 孔左缘`` 且 ``孔右缘 <= r``，边界相切算落入）且**尚未实钻**的孔，
+  才列入这一趟可钻的孔。
+
+两套摆法
+--------
+* 方案一 ``max_each``：两面各自取可钻孔数最多的摆法；同为最多时，选翻面时需要
+  挪动的垫条根数最少的一组（再并列用确定性字典序）。
+* 方案二 ``fixed``：翻面时两根垫条都不挪（同一组左右缘要同时躲开两面五金），
+  使两面合计可钻孔数最多。
+任一方案不存在合法摆放时，``feasible=False`` 并给出中文诊断。
 """
 
 from __future__ import annotations
 
 import math
-from itertools import combinations
 from typing import Any
 
-# ---------------------------------------------------------------------------
-# 常量（工艺默认值，全部以 mm 为单位；可在 UI 说明中看到规则）
-# ---------------------------------------------------------------------------
-MAX_STRIPS = 16                 # 最多 16 根挂条
-HOLES_PER_STRIP = 2             # 每根挂条同一面两个固定孔
-EPS = 1e-6                      # 几何容差
-POSITIVE_TOL = 1e-9             # 余厚为正的判定容差
-ROUND_STEP = 0.5                # 孔深按 0.5 mm 取整（木工量具刻度）
-MIN_ENGAGE_MM = 10.0            # 固定孔最小有效钻入深度下限
-ENGAGE_FACTOR = 1.5             # 标准钻入深度 ≈ 1.5 × 孔径
-DEEP_EXTRA_MM = 6.0             # 加深搭配相对标准搭配的增量
-MIN_WEB_MM = 1.0                # 加深档自身孔底至少保留的余厚
+EPS = 1e-6            # 几何容差（mm）
+ROUND_DIGITS = 3      # 输出位置保留位数
+MAX_HARDWARE = 64     # 单面五金段数的录入上限（演示场景足够）
+MAX_HOLES = 128       # 单面孔数的录入上限
 
 FACE_CN = {"front": "正面", "back": "背面"}
-FACE_CODE = {"front": "F", "back": "B"}
+FACES = ("front", "back")
+OPPOSITE = {"front": "back", "back": "front"}
 
 
 class ValidationError(ValueError):
-    """录入数据不满足几何 / 业务约束。``errors`` 收集全部中文错误。"""
+    """录入数据不满足几何 / 业务约束，``errors`` 收集全部中文错误。"""
 
     def __init__(self, errors: list[str]):
         self.errors = [str(e) for e in errors]
@@ -44,32 +51,33 @@ class ValidationError(ValueError):
 # ---------------------------------------------------------------------------
 # 基础工具
 # ---------------------------------------------------------------------------
-def round_half_up(value: float, step: float = ROUND_STEP) -> float:
-    """按 step 向上取到最近刻度（0.5 mm），避免银行家舍入。"""
-    if value is None or (isinstance(value, float) and math.isnan(value)):
-        return 0.0
-    n = math.floor(float(value) / step + 0.5)
-    return round(n * step, 6)
+def rnd(value: float) -> float:
+    """输出用：去掉浮点尾差。"""
+    return round(float(value), ROUND_DIGITS)
 
 
 def as_number(value: Any, label: str, errors: list[str], *,
-              positive: bool = True, max_value: float | None = None) -> float | None:
+              non_negative: bool = False, max_value: float | None = None) -> float | None:
     """把输入安全转成有限数值；失败时把中文错误追加到 errors。"""
     if value is None or value == "":
         errors.append(f"{label}不能为空")
         return None
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (type(None), TypeError, ValueError):
         errors.append(f"{label}必须是数字（毫米），当前为 {value!r}")
         return None
     if not math.isfinite(num):
         errors.append(f"{label}必须是有限数字")
         return None
-    if positive and num <= 0:
+    if non_negative:
+        if num < -EPS:
+            errors.append(f"{label}不能为负，当前为 {num:g}")
+            return None
+    elif num <= 0:
         errors.append(f"{label}必须大于 0，当前为 {num:g}")
         return None
-    if max_value is not None and num > max_value:
+    if max_value is not None and num > max_value + EPS:
         errors.append(f"{label}过大（上限 {max_value:g} mm）")
         return None
     return num
@@ -79,503 +87,582 @@ def face_cn(face: str) -> str:
     return FACE_CN.get(face, str(face))
 
 
-def hole_key(h: dict[str, Any]) -> str:
-    """孔的稳定标识：优先数据库 id，否则用调用方给的 key。"""
-    if h.get("id") is not None:
-        return f"h{h['id']}"
-    if h.get("key") is not None:
-        return str(h["key"])
-    return f"x{id(h)}"
-
-
-def strip_label(strip: dict[str, Any], index: int) -> str:
-    return str(strip.get("label") or f"挂条{strip.get('seq') or index + 1}")
-
-
-def hole_label(hv: dict[str, Any]) -> str:
-    return f"{hv['strip_label']}·{face_cn(hv['face'])}孔{hv['seq']}"
+def merge_ranges(ranges: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """合并相交 / 相接的闭区间，返回按左缘升序的区间列表。"""
+    if not ranges:
+        return []
+    items = sorted((float(a), float(c)) for a, c in ranges)
+    merged: list[list[float]] = []
+    for a, c in items:
+        if not merged or a > merged[-1][1] + EPS:
+            merged.append([a, c])
+        else:
+            merged[-1][1] = max(merged[-1][1], c)
+    return [(a, c) for a, c in merged]
 
 
 # ---------------------------------------------------------------------------
-# 录入校验
+# 录入校验（一次性收集全部中文错误）
 # ---------------------------------------------------------------------------
-def validate_board_payload(data: dict[str, Any]) -> list[str]:
-    """校验展板参数与全部挂条 / 孔位，返回中文错误列表（空列表 = 通过）。
-
-    一次性收集所有错误，方便网页一次性展示。
-    """
+def validate_workbench_payload(data: dict[str, Any]) -> list[str]:
     errors: list[str] = []
-    width = as_number(data.get("width_mm"), "板宽（宽）", errors, max_value=100000)
-    height = as_number(data.get("height_mm"), "板高（高）", errors, max_value=100000)
-    thickness = as_number(data.get("thickness_mm"), "板厚", errors, max_value=100000)
+    width = as_number(data.get("width_mm"), "板宽", errors, max_value=100000)
+    height = as_number(data.get("height_mm"), "板高", errors, max_value=100000)
+    batten = as_number(data.get("batten_width_mm"), "垫条宽度", errors, max_value=100000)
 
-    raw_strips = data.get("strips")
-    if raw_strips is None:
-        raw_strips = []
-    if not isinstance(raw_strips, list):
-        return ["挂条数据格式错误：strips 必须是数组"]
+    if width is not None and batten is not None and batten * 2.0 > width + EPS:
+        errors.append(
+            f"两根垫条各宽 {batten:g} mm，合计 {2 * batten:g} mm 超过板宽 {width:g} mm，"
+            "无法分置中线两侧且各自在板内"
+        )
 
-    if len(raw_strips) > MAX_STRIPS:
-        errors.append(f"挂条最多 {MAX_STRIPS} 根，当前录入 {len(raw_strips)} 根")
-
-    # 每个面收集圆盘，用于同面重叠检查
-    face_disks: dict[str, list[dict[str, Any]]] = {"front": [], "back": []}
-
-    for si, strip in enumerate(raw_strips):
-        if not isinstance(strip, dict):
-            errors.append(f"第 {si + 1} 根挂条数据格式错误")
+    raw_hw = data.get("hardware")
+    if raw_hw is None:
+        raw_hw = []
+    if not isinstance(raw_hw, list):
+        errors.append("五金数据格式错误：hardware 必须是数组")
+        raw_hw = []
+    hw_counts = {"front": 0, "back": 0}
+    for i, item in enumerate(raw_hw):
+        if not isinstance(item, dict):
+            errors.append(f"第 {i + 1} 段五金数据格式错误")
             continue
-        sname = strip_label(strip, si)
-        face = strip.get("face")
+        face = item.get("face")
         if face not in FACE_CN:
-            errors.append(f"{sname}：面别必须是 front（正面）或 back（背面）")
-            face = None
-
-        holes = strip.get("holes")
-        if not isinstance(holes, list):
-            errors.append(f"{sname}：必须包含两个固定孔")
+            errors.append(f"第 {i + 1} 段五金：面别必须是 front（正面）或 back（背面）")
             continue
-        if len(holes) != HOLES_PER_STRIP:
+        hw_counts[face] += 1
+        label = f"{face_cn(face)}五金第 {hw_counts[face]} 段"
+        lo = as_number(item.get("lo_mm"), f"{label} 左缘", errors, non_negative=True)
+        hi = as_number(item.get("hi_mm"), f"{label} 右缘", errors, non_negative=True)
+        if lo is not None and hi is not None:
+            if hi <= lo + EPS:
+                errors.append(f"{label} 右缘必须大于左缘（当前 {lo:g} ~ {hi:g} mm）")
+            if width is not None:
+                if lo < -EPS or hi > width + EPS:
+                    errors.append(f"{label} 范围 {lo:g}~{hi:g} mm 超出板宽 0~{width:g} mm")
+
+    raw_holes = data.get("holes")
+    if raw_holes is None:
+        raw_holes = []
+    if not isinstance(raw_holes, list):
+        errors.append("孔位数据格式错误：holes 必须是数组")
+        raw_holes = []
+    hole_counts = {"front": 0, "back": 0}
+    for i, item in enumerate(raw_holes):
+        if not isinstance(item, dict):
+            errors.append(f"第 {i + 1} 个孔数据格式错误")
+            continue
+        face = item.get("face")
+        if face not in FACE_CN:
+            errors.append(f"第 {i + 1} 个孔：面别必须是 front（正面）或 back（背面）")
+            continue
+        hole_counts[face] += 1
+        label = f"{face_cn(face)}孔{hole_counts[face]}"
+        x = as_number(item.get("x_mm"), f"{label} 孔心 X", errors, non_negative=True)
+        y = as_number(item.get("y_mm"), f"{label} 孔心 Y", errors, non_negative=True)
+        dia = as_number(item.get("diameter_mm"), f"{label} 孔径", errors)
+        if x is None or y is None or dia is None:
+            continue
+        r = dia / 2.0
+        if width is not None and (x - r < -EPS or x + r > width + EPS):
             errors.append(
-                f"{sname}（{face_cn(face) if face else '未指定面'}）必须恰好有 "
-                f"{HOLES_PER_STRIP} 个固定孔，当前 {len(holes)} 个"
+                f"{label} 孔口横向超出板宽：X={x:g}，半径={r:g}，"
+                f"范围 {x - r:g}~{x + r:g} mm 需落在 0~{width:g} mm 内"
+            )
+        if height is not None and (y - r < -EPS or y + r > height + EPS):
+            errors.append(
+                f"{label} 孔口纵向超出板高：Y={y:g}，半径={r:g}，"
+                f"范围 {y - r:g}~{y + r:g} mm 需落在 0~{height:g} mm 内"
             )
 
-        for hi, hole in enumerate(holes):
-            if not isinstance(hole, dict):
-                errors.append(f"{sname} 第 {hi + 1} 个孔数据格式错误")
-                continue
-            label = f"{sname}·{face_cn(face) if face else '?'}孔{hi + 1}"
-            x = as_number(hole.get("x_mm"), f"{label} 的孔心 X（距所见左上角）", errors)
-            y = as_number(hole.get("y_mm"), f"{label} 的孔心 Y（距所见左上角）", errors)
-            dia = as_number(hole.get("diameter_mm"), f"{label} 的孔径", errors,
-                            max_value=100000)
-            if x is None or y is None or dia is None:
-                continue
-
-            r = dia / 2.0
-            # 孔口圆盘必须完整位于板内（允许与板边相切）
-            if width is not None:
-                if x - r < -EPS:
-                    errors.append(
-                        f"{label} 超出板左缘：X={x:g}，半径={r:g}，"
-                        f"左缘余量 {x - r:g} mm（需 ≥ 0）"
-                    )
-                if x + r > width + EPS:
-                    errors.append(
-                        f"{label} 超出板右缘：X={x:g}，半径={r:g}，"
-                        f"右缘余量 {width - (x + r):g} mm（需 ≥ 0）"
-                    )
-            if height is not None:
-                if y - r < -EPS:
-                    errors.append(
-                        f"{label} 超出板上缘：Y={y:g}，半径={r:g}，"
-                        f"上缘余量 {y - r:g} mm（需 ≥ 0）"
-                    )
-                if y + r > height + EPS:
-                    errors.append(
-                        f"{label} 超出板下缘：Y={y:g}，半径={r:g}，"
-                        f"下缘余量 {height - (y + r):g} mm（需 ≥ 0）"
-                    )
-
-            if face is not None:
-                face_disks[face].append({
-                    "label": label, "x": x, "y": y, "r": r,
-                })
-
-    # 同面任意两孔不得重叠（不同挂条之间也要检查）
-    for face, disks in face_disks.items():
-        for a, b in combinations(disks, 2):
-            dist = math.hypot(a["x"] - b["x"], a["y"] - b["y"])
-            sum_r = a["r"] + b["r"]
-            if dist < sum_r - EPS:
-                errors.append(
-                    f"同面（{face_cn(face)}）孔口互不重叠：{a['label']} 与 {b['label']}，"
-                    f"中心距 {dist:.1f} mm 小于两孔半径和 {sum_r:.1f} mm"
-                )
+    if hw_counts["front"] + hw_counts["back"] > MAX_HARDWARE:
+        errors.append(f"五金段数合计上限 {MAX_HARDWARE} 段")
+    if hole_counts["front"] + hole_counts["back"] > MAX_HOLES:
+        errors.append(f"孔数合计上限 {MAX_HOLES} 个")
     return errors
 
 
 # ---------------------------------------------------------------------------
-# 几何投影与重叠
+# 归一化视图
 # ---------------------------------------------------------------------------
-def flatten_holes(board: dict[str, Any]) -> list[dict[str, Any]]:
-    """把带 strips/holes 的展板字典展平为统一的孔视图列表。"""
-    width = float(board["width_mm"])
+def hardware_ranges(board: dict[str, Any], face: str) -> list[tuple[float, float]]:
+    """取某一面的凸出五金横向范围（已合并）。"""
+    out: list[tuple[float, float]] = []
+    for hw in board.get("hardware", []):
+        if hw.get("face") != face:
+            continue
+        out.append((float(hw["lo_mm"]), float(hw["hi_mm"])))
+    return merge_ranges(out)
+
+
+def normalize_holes(board: dict[str, Any]) -> list[dict[str, Any]]:
+    """孔统一为横向区间视图，并按面内孔号排序。"""
     out: list[dict[str, Any]] = []
-    for si, strip in enumerate(board.get("strips", [])):
-        face = strip.get("face")
-        s_label = strip_label(strip, si)
-        for hi, h in enumerate(strip.get("holes", [])):
-            hv = {
-                "key": hole_key(h) if h.get("id") is not None or h.get("key") else f"s{si}-h{hi}",
-                "hole_id": h.get("id"),
-                "strip_id": strip.get("id"),
-                "strip_seq": strip.get("seq", si + 1),
-                "strip_label": s_label,
-                "face": face,
-                "seq": h.get("seq", hi + 1),
-                "x_mm": float(h["x_mm"]),
-                "y_mm": float(h["y_mm"]),
-                "diameter_mm": float(h["diameter_mm"]),
-                "actual_depth_mm": (
-                    float(h["actual_depth_mm"])
-                    if h.get("actual_depth_mm") is not None else None
-                ),
-                "_width": width,
-            }
-            hv["label"] = hole_label(hv)
-            out.append(hv)
+    for h in board.get("holes", []):
+        face = h.get("face")
+        if face not in FACE_CN:
+            continue
+        x = float(h["x_mm"])
+        dia = float(h["diameter_mm"])
+        r = dia / 2.0
+        drilled = bool(h.get("drilled"))
+        out.append({
+            "hole_id": h.get("id"),
+            "face": face,
+            "hole_no": int(h.get("seq", 0)),
+            "label": h.get("label") or f"{FACE_CN.get(face, face)}孔{h.get('seq', '?')}",
+            "x_mm": x,
+            "y_mm": float(h["y_mm"]),
+            "diameter_mm": dia,
+            "lo_mm": x - r,
+            "hi_mm": x + r,
+            "drilled": drilled,
+        })
+    out.sort(key=lambda h: (h["face"] != "front", h["hole_no"], h["lo_mm"]))
     return out
 
 
-def projected_xy(hv: dict[str, Any], width: float) -> tuple[float, float]:
-    """返回孔心在正面基准坐标系中的 (x, y)。背面沿竖边翻面 → 水平镜像。"""
-    x, y = hv["x_mm"], hv["y_mm"]
-    if hv["face"] == "back":
-        x = width - x
-    return x, y
-
-
-def _lens_area(r1: float, r2: float, d: float) -> float:
-    """两圆相交透镜面积（含包含 / 相切退化情形）。"""
-    if d <= 0:
-        return math.pi * min(r1, r2) ** 2
-    if d >= r1 + r2:
-        return 0.0
-    if d <= abs(r1 - r2):
-        return math.pi * min(r1, r2) ** 2
-    a = (d * d + r1 * r1 - r2 * r2) / (2 * d * r1)
-    b = (d * d + r2 * r2 - r1 * r1) / (2 * d * r2)
-    a = max(-1.0, min(1.0, a))
-    b = max(-1.0, min(1.0, b))
-    core = (-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)
-    return r1 * r1 * math.acos(a) + r2 * r2 * math.acos(b) - 0.5 * math.sqrt(max(0.0, core))
-
-
-def find_overlaps(holes: list[dict[str, Any]], width: float) -> list[dict[str, Any]]:
-    """找出所有正反面孔口投影相交（含相切）的孔对。"""
-    pairs: list[dict[str, Any]] = []
-    proj = {hv["key"]: projected_xy(hv, width) for hv in holes}
-    for i in range(len(holes)):
-        for j in range(i + 1, len(holes)):
-            a, b = holes[i], holes[j]
-            if a["face"] == b["face"]:
-                continue  # 同面重叠已在录入校验中禁止
-            ax, ay = proj[a["key"]]
-            bx, by = proj[b["key"]]
-            dist = math.hypot(ax - bx, ay - by)
-            ra, rb = a["diameter_mm"] / 2.0, b["diameter_mm"] / 2.0
-            if dist <= ra + rb + EPS:
-                mx, my = (ax + bx) / 2.0, (ay + by) / 2.0
-                pairs.append({
-                    "key_a": a["key"], "key_b": b["key"],
-                    "hole_a": a, "hole_b": b,
-                    "dist_mm": dist,
-                    "radius_sum_mm": ra + rb,
-                    "overlap_area_mm2": _lens_area(ra, rb, dist),
-                    "mid_x_mm": mx, "mid_y_mm": my,
-                    "label": f"{a['label']} ↔ {b['label']}",
-                })
-    return pairs
-
-
 # ---------------------------------------------------------------------------
-# 两种钻深搭配的生成
+# 垫条可行域
 # ---------------------------------------------------------------------------
-def required_depth(diameter_mm: float) -> float:
-    """工艺上建议的最小钻入深度（0.5 mm 刻度向上取整）。"""
-    return round_half_up(max(MIN_ENGAGE_MM, ENGAGE_FACTOR * float(diameter_mm)))
+def _base_domain(width: float, batten: float, side: str) -> tuple[float, float]:
+    """垫条左缘的基础可行域：左垫条 [0, W/2-b]，右垫条 [W/2, W-b]。"""
+    mid = width / 2.0
+    if side == "left":
+        return 0.0, mid - batten
+    return mid, width - batten
 
 
-def build_combos(board: dict[str, Any]) -> list[dict[str, Any]]:
-    """为每根挂条生成恰好两种可用的钻深搭配。
+def allowed_edge_intervals(width: float, batten: float, side: str,
+                           down_hardware: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """计算某根垫条左缘的全部可行闭区间。
 
-    搭配 A「稳妥限深」：两孔取标准限深（满足最小钻入；若已回填实测，则
-    不浅于实测）——余厚最大化的基础档。
-    搭配 B「加深固定」：两孔在标准限深上增加 ``DEEP_EXTRA_MM``，并受
-    板厚留底 ``MIN_WEB_MM`` 约束——固定更强的备选档。
-
-    注意：这里只生成候选；整板是否为正余厚、选哪一组，由
-    :func:`select_best` 在全局枚举中决定。
+    垫条 [e, e+b] 与五金 [a, c] 严格内部重叠的条件是 ``e < c 且 e+b > a``，
+    即禁域为开区间 ``(a-b, c)``；从基础闭区间中逐段扣除即得可行闭区间。
     """
-    thickness = float(board["thickness_mm"])
-    result: list[dict[str, Any]] = []
-    for si, strip in enumerate(board.get("strips", [])):
-        s_label = strip_label(strip, si)
-        hole_infos: list[dict[str, Any]] = []
-        std_depths: dict[str, float] = {}
-        deep_depths: dict[str, float] = {}
-        for hi, h in enumerate(strip.get("holes", [])):
-            hv_key = hole_key(h) if h.get("id") is not None or h.get("key") else f"s{si}-h{hi}"
-            dia = float(h["diameter_mm"])
-            req = required_depth(dia)
-            actual = h.get("actual_depth_mm")
-            actual_num = float(actual) if actual is not None else None
-            # 重排不得选比实测更浅的深度：实测是硬下界
-            floor_val = req if actual_num is None else max(req, actual_num)
-            std = round_half_up(floor_val)
-            deep_raw = min(thickness - MIN_WEB_MM, floor_val + DEEP_EXTRA_MM)
-            deep = round_half_up(max(deep_raw, std))
-            std_depths[hv_key] = std
-            deep_depths[hv_key] = deep
-            hole_infos.append({
-                "key": hv_key,
-                "hole_id": h.get("id"),
-                "seq": h.get("seq", hi + 1),
-                "x_mm": float(h["x_mm"]),
-                "y_mm": float(h["y_mm"]),
-                "diameter_mm": dia,
-                "actual_depth_mm": actual_num,
-                "required_depth_mm": req,
-                "std_depth_mm": std,
-                "deep_depth_mm": deep,
+    lo0, hi0 = _base_domain(width, batten, side)
+    if lo0 > hi0 + EPS:
+        return []
+    intervals: list[tuple[float, float]] = [(lo0, hi0)]
+    for a, c in down_hardware:
+        forbid_lo, forbid_hi = a - batten, c
+        kept: list[tuple[float, float]] = []
+        for iv_lo, iv_hi in intervals:
+            # 与开区间 (forbid_lo, forbid_hi) 内部不相交则整段保留；
+            # 端点恰好相接（iv_hi==forbid_lo 或 iv_lo==forbid_hi）属于贴边，合法
+            if iv_hi <= forbid_lo + EPS or iv_lo >= forbid_hi - EPS:
+                kept.append((iv_lo, iv_hi))
+                continue
+            # 左残段：贴边点 forbid_lo 合法，即便与 iv_lo 重合（退化单点 [p,p]）也要保留
+            if forbid_lo >= iv_lo - EPS:
+                kept.append((iv_lo, min(iv_hi, forbid_lo)))
+            # 右残段：贴边点 forbid_hi 合法，即便与 iv_hi 重合（退化单点 [p,p]）也要保留
+            if forbid_hi <= iv_hi + EPS:
+                kept.append((max(iv_lo, forbid_hi), iv_hi))
+        # 合并 / 丢弃真正为空（左缘>右缘）的段
+        cleaned: list[tuple[float, float]] = []
+        for q_lo, q_hi in kept:
+            if q_lo > q_hi + EPS:
+                continue
+            if cleaned and q_lo <= cleaned[-1][1] + EPS:
+                cleaned[-1] = (cleaned[-1][0], max(cleaned[-1][1], q_hi))
+            else:
+                cleaned.append((q_lo, q_hi))
+        intervals = cleaned
+        if not intervals:
+            break
+    return intervals
+
+
+def _candidate_edges(width: float, batten: float, side: str,
+                     down_hardware: list[tuple[float, float]],
+                     up_holes: list[dict[str, Any]]) -> list[float]:
+    """枚举可能改变可钻孔数的垫条左缘候选点，并过滤出可行点。
+
+    可行域端点、五金禁域端点（贴边点）、孔口边界点（左垫条取 孔左缘-b、
+    右垫条取 孔右缘）之外的位置不会改变任何孔的落入判定，故最优解必在候选点上。
+    """
+    intervals = allowed_edge_intervals(width, batten, side, down_hardware)
+    if not intervals:
+        return []
+    base_lo, base_hi = _base_domain(width, batten, side)
+    points: set[float] = {round(base_lo, 9), round(base_hi, 9)}
+    for iv_lo, iv_hi in intervals:
+        points.add(round(iv_lo, 9))
+        points.add(round(iv_hi, 9))
+    for a, c in down_hardware:
+        points.add(round(a - batten, 9))
+        points.add(round(c, 9))
+    for h in up_holes:
+        if side == "left":
+            points.add(round(h["lo_mm"] - batten, 9))
+        else:
+            points.add(round(h["hi_mm"], 9))
+
+    def feasible(e: float) -> bool:
+        if not any(iv_lo - EPS <= e <= iv_hi + EPS for iv_lo, iv_hi in intervals):
+            return False
+        for a, c in down_hardware:
+            if e < c - EPS and e + batten > a + EPS:
+                return False
+        return True
+
+    out: list[float] = []
+    for p in points:
+        # 钳到基础域，避免浮点尾差把贴边点推出可行闭区间
+        p = min(max(p, base_lo), base_hi)
+        if feasible(p):
+            out.append(round(p, 9))
+    return sorted(set(out))
+
+
+def _hole_in_gap(h: dict[str, Any], inner_left: float, inner_right: float) -> bool:
+    """孔口整个落在两垫条内沿之间（相切允许），且该孔尚未实钻。"""
+    if h["drilled"]:
+        return False
+    return h["lo_mm"] >= inner_left - EPS and h["hi_mm"] <= inner_right + EPS
+
+
+def enumerate_placements(width: float, batten: float,
+                         down_hardware: list[tuple[float, float]],
+                         up_holes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """枚举某一趟（某面朝上）全部代表性可行摆放及其可钻孔号。"""
+    lefts = _candidate_edges(width, batten, "left", down_hardware, up_holes)
+    rights = _candidate_edges(width, batten, "right", down_hardware, up_holes)
+    out: list[dict[str, Any]] = []
+    for l in lefts:
+        for r in rights:
+            if l + batten > r + EPS:
+                continue  # 内沿不得倒挂（半区约束下理论不会发生，防御一下）
+            inner_left, inner_right = l + batten, r
+            drillable = [h["hole_no"] for h in up_holes
+                         if _hole_in_gap(h, inner_left, inner_right)]
+            out.append({
+                "left_edge_mm": rnd(l),
+                "right_edge_mm": rnd(r),
+                "inner_left_mm": rnd(inner_left),
+                "inner_right_mm": rnd(inner_right),
+                "drillable": drillable,
+                "count": len(drillable),
             })
+    return out
 
-        result.append({
-            "strip_id": strip.get("id"),
-            "strip_seq": strip.get("seq", si + 1),
-            "label": s_label,
-            "face": strip.get("face"),
-            "holes": hole_infos,
-            "combos": [
-                {
-                    "index": 0,
-                    "code": "A",
-                    "name": "搭配 A · 稳妥限深",
-                    "strategy": "conservative",
-                    "summary": "两孔按标准限深钻孔，满足固定所需最小钻入，余厚最大",
-                    "depths": std_depths,
-                },
-                {
-                    "index": 1,
-                    "code": "B",
-                    "name": "搭配 B · 加深固定",
-                    "strategy": "deep",
-                    "summary": f"两孔在标准限深上各加深 {DEEP_EXTRA_MM:g} mm，"
-                               f"且孔底至少留 {MIN_WEB_MM:g} mm",
-                    "depths": deep_depths,
-                },
-            ],
-        })
-    return result
+
+def _blocking_hardware(width: float, batten: float, side: str,
+                       down_hardware: list[tuple[float, float]]) -> list[list[float]]:
+    """列出使该侧垫条可行域为空（或被压缩）的五金段，用于诊断。"""
+    lo0, hi0 = _base_domain(width, batten, side)
+    blocked = []
+    for a, c in down_hardware:
+        # 禁域 (a-b, c) 与基础域有严格交集才会产生影响
+        if a - batten < hi0 - EPS and c > lo0 + EPS:
+            blocked.append([rnd(a), rnd(c)])
+    return blocked
 
 
 # ---------------------------------------------------------------------------
-# 余厚评估
+# 两套摆法
 # ---------------------------------------------------------------------------
-def evaluate_selection(board: dict[str, Any],
-                       combos: list[dict[str, Any]],
-                       choice: dict[Any, int]) -> dict[str, Any]:
-    """按给定选组（{strip_id: combo_index}）计算各临界点余厚。
-
-    返回报告包含：每个孔底的单孔余厚、每对正反投影重叠区的双孔余厚、
-    全局最薄余厚、是否全部为正、按余厚升序的临界点列表。
-    """
-    thickness = float(board["thickness_mm"])
-    width = float(board["width_mm"])
-    holes = flatten_holes(board)
-    hole_by_key = {hv["key"]: hv for hv in holes}
-
-    # 汇总本次选组下每个孔的限深
-    depths: dict[str, float] = {}
-    chosen_meta: list[dict[str, Any]] = []
-    for sc in combos:
-        sid = sc["strip_id"]
-        idx = int(choice.get(str(sid), choice.get(sid, 0)))
-        idx = max(0, min(1, idx))
-        combo = sc["combos"][idx]
-        for k, d in combo["depths"].items():
-            depths[k] = float(d)
-        chosen_meta.append({
-            "strip_id": sid, "label": sc.get("label", ""), "face": sc.get("face"),
-            "combo_index": idx,
-            "combo_code": combo.get("code", "AB"[idx]),
-            "combo_name": combo.get("name", ""),
-        })
-
-    points: list[dict[str, Any]] = []
-
-    # 1) 每个孔自身孔底：板厚 - 单孔深度（“其余孔下只减一孔”）
-    for hv in holes:
-        d = depths.get(hv["key"])
-        if d is None:
-            continue
-        residual = thickness - d
-        points.append({
-            "kind": "single",
-            "kind_cn": "孔底 · 单孔覆盖",
-            "key": hv["key"],
-            "label": hv["label"],
-            "face": hv["face"],
-            "x_mm": hv["x_mm"],
-            "y_mm": hv["y_mm"],
-            "depth_mm": round(d, 3),
-            "residual_raw_mm": residual,
-            "residual_mm": round(residual, 3),
-            "formula": f"T({thickness:g}) − d({d:g}) = {residual:g}",
-        })
-
-    # 2) 正反投影重叠区：板厚 - 两孔深度
-    overlaps = find_overlaps(holes, width)
-    for p in overlaps:
-        ka, kb = p["key_a"], p["key_b"]
-        da, db = depths.get(ka), depths.get(kb)
-        if da is None or db is None:
-            continue
-        residual = thickness - da - db
-        points.append({
-            "kind": "overlap",
-            "kind_cn": "正反孔口投影重叠区",
-            "key": f"{ka}||{kb}",
-            "label": p["label"],
-            "keys": [ka, kb],
-            "x_mm": round(p["mid_x_mm"], 2),
-            "y_mm": round(p["mid_y_mm"], 2),
-            "dist_mm": round(p["dist_mm"], 2),
-            "overlap_area_mm2": round(p["overlap_area_mm2"], 1),
-            "depth_a_mm": round(da, 3),
-            "depth_b_mm": round(db, 3),
-            "residual_raw_mm": residual,
-            "residual_mm": round(residual, 3),
-            "formula": f"T({thickness:g}) − d₁({da:g}) − d₂({db:g}) = {residual:g}",
-        })
-
-    if points:
-        min_raw = min(p["residual_raw_mm"] for p in points)
-        min_residual = round(min_raw, 3)
-        thinnest = [p for p in points if abs(p["residual_raw_mm"] - min_raw) <= 1e-9]
-    else:
-        min_raw, min_residual, thinnest = None, None, []
-
-    feasible = min_raw is not None and min_raw > POSITIVE_TOL
-    # 深度本身必须为正
-    if any(d <= 0 for d in depths.values()):
-        feasible = False
-
-    points_sorted = sorted(points, key=lambda p: p["residual_raw_mm"])
-    total_depth = sum(depths.values())
-
+def _round_info(face: str, down_face: str, placement: dict[str, Any]) -> dict[str, Any]:
     return {
-        "feasible": feasible,
-        "min_residual_mm": min_residual,
-        "min_residual_raw_mm": min_raw,
-        "thinnest_points": [
-            {"kind": p["kind"], "kind_cn": p["kind_cn"], "label": p["label"],
-             "residual_mm": p["residual_mm"], "formula": p["formula"]}
-            for p in thinnest
-        ],
-        "points": points_sorted,
-        "depths": {k: round(v, 3) for k, v in depths.items()},
-        "chosen": chosen_meta,
-        "overlap_count": len(overlaps),
-        "total_depth_mm": round(total_depth, 3),
+        "up_face": face,
+        "down_face": down_face,
+        "feasible": True,
+        "left_edge_mm": placement["left_edge_mm"],
+        "right_edge_mm": placement["right_edge_mm"],
+        "inner_left_mm": placement["inner_left_mm"],
+        "inner_right_mm": placement["inner_right_mm"],
+        "drillable_holes": placement["drillable"],
+        "drillable_count": placement["count"],
     }
 
 
-def select_best(board: dict[str, Any], combos: list[dict[str, Any]]) -> dict[str, Any]:
-    """枚举每根挂条的两种选组（最多 2^16 = 65536），选最薄余厚最大的方案。
+def _infeasible_round(width: float, batten: float, face: str,
+                      down_hw: list[tuple[float, float]]) -> dict[str, Any]:
+    down_face = OPPOSITE[face]
+    diag: list[str] = []
+    for side, side_cn in (("left", "左垫条"), ("right", "右垫条")):
+        if not allowed_edge_intervals(width, batten, side, down_hw):
+            blocked = _blocking_hardware(width, batten, side, down_hw)
+            ranges = "、".join(f"[{a:g}, {c:g}]" for a, c in blocked) or "整半区"
+            diag.append(
+                f"{face_cn(face)}朝上（{face_cn(down_face)}朝下）时{side_cn}无处可放："
+                f"朝下面凸出五金 {ranges} mm 占满了该侧可行位置（垫条宽 {batten:g} mm）"
+            )
+    if not diag:
+        diag.append(f"{face_cn(face)}朝上时不存在合法垫条摆放")
+    return {
+        "up_face": face,
+        "down_face": down_face,
+        "feasible": False,
+        "left_edge_mm": None,
+        "right_edge_mm": None,
+        "inner_left_mm": None,
+        "inner_right_mm": None,
+        "drillable_holes": [],
+        "drillable_count": 0,
+        "diagnostics": diag,
+    }
 
-    目标（按优先级）：
-      1. 所有临界点余厚严格为正；
-      2. 全局最薄处余厚最大化；
-      3. 并列时总钻深更小（更保守）；
-      4. 再并列时选位序更小的组合位（确定性，优先搭配 A）。
+
+def _global_candidate_edges(width: float, batten: float, side: str,
+                            all_hardware: list[tuple[float, float]],
+                            all_holes: list[dict[str, Any]]) -> list[float]:
+    """两面并集候选点：基础域端点 + 两面五金禁域端点 + 两面孔口边界点。
+
+    方案一选“少挪条”时，两面可能共用某个**内部位置**（既非本面孔边界也非本面
+    五金端点，而是另一面的边界点），故候选必须取两面并集，否则会漏掉更省挪条的解。
     """
-    n = len(combos)
-    if n == 0:
+    base_lo, base_hi = _base_domain(width, batten, side)
+    points: set[float] = {round(base_lo, 9), round(base_hi, 9)}
+    for a, c in all_hardware:
+        points.add(round(a - batten, 9))
+        points.add(round(c, 9))
+    for h in all_holes:
+        if side == "left":
+            points.add(round(h["lo_mm"] - batten, 9))
+        else:
+            points.add(round(h["hi_mm"], 9))
+    return sorted(round(min(max(p, base_lo), base_hi), 9) for p in points)
+
+
+def _edge_feasible(width: float, batten: float, side: str, e: float,
+                   down_hardware: list[tuple[float, float]]) -> bool:
+    intervals = allowed_edge_intervals(width, batten, side, down_hardware)
+    if not any(iv_lo - EPS <= e <= iv_hi + EPS for iv_lo, iv_hi in intervals):
+        return False
+    for a, c in down_hardware:
+        if e < c - EPS and e + batten > a + EPS:
+            return False
+    return True
+
+
+def build_scheme_max_each(width: float, batten: float,
+                          hw: dict[str, list[tuple[float, float]]],
+                          holes: list[dict[str, Any]]) -> dict[str, Any]:
+    """方案一：两面各取最多，同数时翻面少挪垫条。"""
+    # 候选点必须取自两面“原始”五金端点：跨面重叠的段若先合并，会丢掉只对其中一趟
+    # 有效的内部贴边点。可行性仍按各趟“朝下面”的原始五金独立判定。
+    raw_hardware = list(hw["front"]) + list(hw["back"])
+    rounds: dict[str, dict[str, Any]] = {}
+    per_face_best: dict[str, list[dict[str, Any]]] = {}
+
+    for face in FACES:
+        down_face = OPPOSITE[face]
+        down_hw = hw[down_face]
+        up_holes = [h for h in holes if h["face"] == face]
+
+        left_pool = _global_candidate_edges(width, batten, "left", raw_hardware, holes)
+        right_pool = _global_candidate_edges(width, batten, "right", raw_hardware, holes)
+        lefts = [e for e in left_pool
+                 if _edge_feasible(width, batten, "left", e, down_hw)]
+        rights = [e for e in right_pool
+                  if _edge_feasible(width, batten, "right", e, down_hw)]
+        if not lefts or not rights:
+            rounds[face] = _infeasible_round(width, batten, face, down_hw)
+            continue
+
+        placements: list[dict[str, Any]] = []
+        for l in lefts:
+            for r in rights:
+                if l + batten > r + EPS:
+                    continue
+                inner_left, inner_right = l + batten, r
+                drillable = [h["hole_no"] for h in up_holes
+                             if _hole_in_gap(h, inner_left, inner_right)]
+                placements.append({
+                    "left_edge_mm": rnd(l),
+                    "right_edge_mm": rnd(r),
+                    "inner_left_mm": rnd(inner_left),
+                    "inner_right_mm": rnd(inner_right),
+                    "drillable": drillable,
+                    "count": len(drillable),
+                })
+        best_count = max(p["count"] for p in placements)
+        per_face_best[face] = [p for p in placements if p["count"] == best_count]
+        rounds[face] = _round_info(face, down_face, per_face_best[face][0])
+
+    if len(per_face_best) < 2:
         return {
+            "code": "max_each",
+            "name": "方案一 · 两面各钻最多（同数少挪垫条）",
             "feasible": False,
-            "total_assignments": 0,
-            "best_choice": {},
-            "best_report": None,
-            "diagnostics": ["尚未添加挂条，无法生成钻深方案"],
+            "rounds": rounds,
+            "moves": None,
+            "moved_battens": [],
+            "total_drillable": sum(r["drillable_count"] for r in rounds.values()),
+            "diagnostics": [d for r in rounds.values() for d in r.get("diagnostics", [])],
         }
 
-    best_score = None
-    best_bits = None
-    best_choice: dict[str, int] = {}
-    best_report = None
+    # 两面最大值已各自锁定；在全部最优摆放的组合里选挪条最少、再按字典序确定
+    best_combo = None
+    best_key = None
+    for pf in per_face_best["front"]:
+        for pb in per_face_best["back"]:
+            move_left = abs(pf["left_edge_mm"] - pb["left_edge_mm"]) > EPS
+            move_right = abs(pf["right_edge_mm"] - pb["right_edge_mm"]) > EPS
+            moves = int(move_left) + int(move_right)
+            key = (
+                moves,
+                rnd(abs(pf["left_edge_mm"] - pb["left_edge_mm"])),
+                rnd(abs(pf["right_edge_mm"] - pb["right_edge_mm"])),
+                pf["left_edge_mm"], pf["right_edge_mm"],
+                pb["left_edge_mm"], pb["right_edge_mm"],
+            )
+            if best_key is None or key < best_key:
+                best_key = key
+                best_combo = (pf, pb, moves, move_left, move_right)
 
-    for bits in range(1 << n):
-        choice = {str(sc["strip_id"]): (bits >> i) & 1 for i, sc in enumerate(combos)}
-        report = evaluate_selection(board, combos, choice)
-        if not report["feasible"]:
-            continue
-        score = (
-            report["min_residual_raw_mm"],   # 最薄余厚越大越好
-            -report["total_depth_mm"],       # 并列时总深度越小越好
-            -bits,                           # 再并列优先靠前的搭配位
-        )
-        if best_score is None or score > best_score:
-            best_score = score
-            best_bits = bits
-            best_choice = choice
-            best_report = report
-
-    diagnostics: list[str] = []
-    if best_report is None:
-        # 无解：用“全部搭配 A（每孔最浅）”的报告给出具体原因
-        shallow_choice = {str(sc["strip_id"]): 0 for sc in combos}
-        base = evaluate_selection(board, combos, shallow_choice)
-        for p in base["points"]:
-            if p["residual_raw_mm"] <= POSITIVE_TOL:
-                if p["kind"] == "overlap":
-                    diagnostics.append(
-                        f"{p['label']} 投影重叠：即使两孔都取最浅限深，"
-                        f"余厚 {p['residual_mm']:g} mm（{p['formula']}），不满足严格为正"
-                    )
-                else:
-                    diagnostics.append(
-                        f"{p['label']} 孔深已接近/超过板厚：余厚 {p['residual_mm']:g} mm"
-                        f"（{p['formula']}）"
-                    )
-        if not diagnostics:
-            diagnostics.append("所有选组都无法保证余厚为正，请减浅孔深、调整孔位或更换更厚的板")
-
+    pf, pb, moves, move_left, move_right = best_combo  # type: ignore[misc]
+    rounds["front"] = _round_info("front", "back", pf)
+    rounds["back"] = _round_info("back", "front", pb)
+    moved = []
+    if move_left:
+        moved.append("左垫条")
+    if move_right:
+        moved.append("右垫条")
+    total = pf["count"] + pb["count"]
     return {
-        "feasible": best_report is not None,
-        "total_assignments": 1 << n,
-        "evaluated": 1 << n,
-        "best_bits": best_bits,
-        "best_choice": best_choice,
-        "best_report": best_report,
-        "diagnostics": diagnostics,
+        "code": "max_each",
+        "name": "方案一 · 两面各钻最多（同数少挪垫条）",
+        "feasible": True,
+        "rounds": rounds,
+        "moves": moves,
+        "moved_battens": moved,
+        "total_drillable": total,
+        "diagnostics": [],
     }
 
 
-def plan_board(board: dict[str, Any]) -> dict[str, Any]:
-    """完整规划：生成双搭配 → 全局选优 → 组装可持久化的方案结果。"""
-    errors = validate_board_payload(board)
+def build_scheme_fixed(width: float, batten: float,
+                       hw: dict[str, list[tuple[float, float]]],
+                       holes: list[dict[str, Any]]) -> dict[str, Any]:
+    """方案二：翻面两根都不挪，同一组摆放躲开两面五金，合计钻孔最多。"""
+    common_hw = merge_ranges(hw["front"] + hw["back"])
+    # 候选点需要同时覆盖两面孔的边界
+    placements = enumerate_placements(width, batten, common_hw, holes)
+    if not placements:
+        diag: list[str] = []
+        for side, side_cn in (("left", "左垫条"), ("right", "右垫条")):
+            if not allowed_edge_intervals(width, batten, side, common_hw):
+                diag.append(
+                    f"翻面不挪要求{side_cn}同时躲开两面五金，但两面五金合并后该侧已无可行位置"
+                    f"（垫条宽 {batten:g} mm）"
+                )
+        if not diag:
+            diag.append("不存在能同时躲开两面五金的公共摆放")
+        return {
+            "code": "fixed",
+            "name": "方案二 · 翻面两根都不挪（合计最多）",
+            "feasible": False,
+            "left_edge_mm": None,
+            "right_edge_mm": None,
+            "inner_left_mm": None,
+            "inner_right_mm": None,
+            "faces": {},
+            "moves": None,
+            "moved_battens": [],
+            "total_drillable": 0,
+            "diagnostics": diag,
+        }
+
+    best_combo = None
+    best_key = None
+    faces_out: dict[str, dict[str, Any]] = {}
+    for p in placements:
+        inner_left, inner_right = p["inner_left_mm"], p["inner_right_mm"]
+        per_face: dict[str, list[int]] = {}
+        total = 0
+        for face in FACES:
+            nos = [h["hole_no"] for h in holes
+                   if h["face"] == face and _hole_in_gap(h, inner_left, inner_right)]
+            per_face[face] = nos
+            total += len(nos)
+        key = (-total, p["left_edge_mm"], p["right_edge_mm"])
+        if best_key is None or key < best_key:
+            best_key = key
+            best_combo = (p, per_face, total)
+
+    p, per_face, total = best_combo  # type: ignore[misc]
+    for face in FACES:
+        faces_out[face] = {
+            "up_face": face,
+            "down_face": OPPOSITE[face],
+            "drillable_holes": per_face[face],
+            "drillable_count": len(per_face[face]),
+        }
+    return {
+        "code": "fixed",
+        "name": "方案二 · 翻面两根都不挪（合计最多）",
+        "feasible": True,
+        "left_edge_mm": p["left_edge_mm"],
+        "right_edge_mm": p["right_edge_mm"],
+        "inner_left_mm": p["inner_left_mm"],
+        "inner_right_mm": p["inner_right_mm"],
+        "faces": faces_out,
+        "moves": 0,
+        "moved_battens": [],
+        "total_drillable": total,
+        "diagnostics": [],
+    }
+
+
+def plan_workbench(board: dict[str, Any]) -> dict[str, Any]:
+    """完整规划：校验 → 归一化 → 两套摆法，返回可持久化结果。"""
+    errors = validate_workbench_payload(board)
     if errors:
         raise ValidationError(errors)
-    combos = build_combos(board)
-    selection = select_best(board, combos)
-    if selection["feasible"]:
-        rep = selection["best_report"]
-        thinnest = "；".join(
-            f"{t['label']}（余厚 {t['residual_mm']:g} mm）"
-            for t in rep["thinnest_points"]
+
+    width = float(board["width_mm"])
+    batten = float(board["batten_width_mm"])
+    hw = {face: hardware_ranges(board, face) for face in FACES}
+    holes = normalize_holes(board)
+
+    scheme_max = build_scheme_max_each(width, batten, hw, holes)
+    scheme_fixed = build_scheme_fixed(width, batten, hw, holes)
+
+    messages = []
+    if scheme_max["feasible"]:
+        rf, rb = scheme_max["rounds"]["front"], scheme_max["rounds"]["back"]
+        rf_l = format(rf["left_edge_mm"], "g")
+        rf_r = format(rf["right_edge_mm"], "g")
+        rb_l = format(rb["left_edge_mm"], "g")
+        rb_r = format(rb["right_edge_mm"], "g")
+        messages.append(
+            f"方案一：正面朝上可钻 {rf['drillable_count']} 孔（垫条左缘 "
+            f"{rf_l}/{rf_r} mm），背面朝上可钻 "
+            f"{rb['drillable_count']} 孔（{rb_l}/{rb_r} mm），"
+            f"翻面挪 {scheme_max['moves']} 根。"
         )
-        message = (
-            f"枚举 {selection['total_assignments']} 种选组后，最优方案最薄处余厚 "
-            f"{rep['min_residual_mm']:g} mm（>0）。最薄处：{thinnest}。"
+    else:
+        messages.append("方案一摆不成：" + "；".join(scheme_max["diagnostics"]))
+    if scheme_fixed["feasible"]:
+        sf_l = format(scheme_fixed["left_edge_mm"], "g")
+        sf_r = format(scheme_fixed["right_edge_mm"], "g")
+        messages.append(
+            f"方案二：垫条固定在左缘 {sf_l}/{sf_r} mm，翻面不挪，"
+            f"两面合计可钻 {scheme_fixed['total_drillable']} 孔。"
         )
-        return {
-            "feasible": True,
-            "message": message,
-            "combos": combos,
-            "choice": selection["best_choice"],
-            "report": rep,
-            "total_assignments": selection["total_assignments"],
-            "diagnostics": [],
-        }
+    else:
+        messages.append("方案二摆不成：" + "；".join(scheme_fixed["diagnostics"]))
+
     return {
-        "feasible": False,
-        "message": "排不出满足“余厚严格为正”的方案：" + "；".join(selection["diagnostics"]),
-        "combos": combos,
-        "choice": {},
-        "report": None,
-        "total_assignments": selection["total_assignments"],
-        "diagnostics": selection["diagnostics"],
+        "feasible": scheme_max["feasible"] or scheme_fixed["feasible"],
+        "message": " ".join(messages),
+        "width_mm": width,
+        "height_mm": float(board["height_mm"]),
+        "batten_width_mm": batten,
+        "mid_mm": rnd(width / 2.0),
+        "hardware": {face: [[rnd(a), rnd(c)] for a, c in hw[face]] for face in FACES},
+        "holes": [{
+            "hole_id": h["hole_id"], "face": h["face"], "hole_no": h["hole_no"],
+            "label": h["label"], "x_mm": rnd(h["x_mm"]), "y_mm": rnd(h["y_mm"]),
+            "diameter_mm": rnd(h["diameter_mm"]),
+            "lo_mm": rnd(h["lo_mm"]), "hi_mm": rnd(h["hi_mm"]),
+            "drilled": h["drilled"],
+        } for h in holes],
+        "scheme_max_each": scheme_max,
+        "scheme_fixed": scheme_fixed,
+        "diagnostics": scheme_max["diagnostics"] + scheme_fixed["diagnostics"],
     }

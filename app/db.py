@@ -1,7 +1,7 @@
-"""SQLite 连接、建表与仓储函数。
+"""SQLite 连接、建表与仓储函数（垫条摆放工作台）。
 
 数据库文件路径由环境变量 ``DB_PATH`` 指定，默认放在项目根的 ``data/`` 下；
-Docker Compose 中挂载到 ``/data/board_depth.db`` 以持久化。
+Docker Compose 中挂载到 ``/data/batten_plan.db`` 以持久化。
 """
 
 from __future__ import annotations
@@ -14,80 +14,72 @@ from typing import Any
 
 from flask import g
 
-from . import engine
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DB_PATH = os.environ.get("DB_PATH", str(PROJECT_ROOT / "data" / "board_depth.db"))
+DB_PATH = os.environ.get("DB_PATH", str(PROJECT_ROOT / "data" / "batten_plan.db"))
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS board (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    name          TEXT    NOT NULL DEFAULT '未命名展板',
-    width_mm      REAL    NOT NULL,
-    height_mm     REAL    NOT NULL,
-    thickness_mm   REAL    NOT NULL,
-    created_at    TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
-    updated_at    TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
+CREATE TABLE IF NOT EXISTS workbench (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    name              TEXT    NOT NULL DEFAULT '未命名工作台',
+    width_mm          REAL    NOT NULL,
+    height_mm         REAL    NOT NULL,
+    batten_width_mm   REAL    NOT NULL,
+    created_at        TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
+    updated_at        TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
 );
 
-CREATE TABLE IF NOT EXISTS strip (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    board_id   INTEGER NOT NULL REFERENCES board(id) ON DELETE CASCADE,
-    seq        INTEGER NOT NULL,
-    face       TEXT    NOT NULL CHECK (face IN ('front','back')),
-    label      TEXT    NOT NULL DEFAULT '',
-    created_at TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
-    UNIQUE (board_id, seq)
+CREATE TABLE IF NOT EXISTS hardware (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    workbench_id   INTEGER NOT NULL REFERENCES workbench(id) ON DELETE CASCADE,
+    face           TEXT    NOT NULL CHECK (face IN ('front','back')),
+    lo_mm          REAL    NOT NULL,
+    hi_mm          REAL    NOT NULL,
+    created_at     TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
 );
 
 CREATE TABLE IF NOT EXISTS hole (
-    id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    strip_id          INTEGER NOT NULL REFERENCES strip(id) ON DELETE CASCADE,
-    board_id          INTEGER NOT NULL REFERENCES board(id) ON DELETE CASCADE,
-    seq               INTEGER NOT NULL,
-    x_mm              REAL    NOT NULL,
-    y_mm              REAL    NOT NULL,
-    diameter_mm       REAL    NOT NULL,
-    actual_depth_mm   REAL,
-    actual_updated_at TEXT,
-    created_at        TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
-    UNIQUE (strip_id, seq)
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    workbench_id   INTEGER NOT NULL REFERENCES workbench(id) ON DELETE CASCADE,
+    face           TEXT    NOT NULL CHECK (face IN ('front','back')),
+    seq            INTEGER NOT NULL,
+    x_mm           REAL    NOT NULL,
+    y_mm           REAL    NOT NULL,
+    diameter_mm    REAL    NOT NULL,
+    drilled        INTEGER NOT NULL DEFAULT 0,
+    drilled_at     TEXT,
+    created_at     TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
+    UNIQUE (workbench_id, face, seq)
 );
 
--- 实钻深度回填流水（只增不改，便于追溯“只能加深”）
-CREATE TABLE IF NOT EXISTS depth_audit (
+-- 实钻登记流水（只增不改），便于追溯哪些孔已从“可钻”清单剔除
+CREATE TABLE IF NOT EXISTS drill_audit (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     hole_id        INTEGER NOT NULL REFERENCES hole(id) ON DELETE CASCADE,
-    depth_mm       REAL    NOT NULL,
-    old_depth_mm   REAL,
     note           TEXT    NOT NULL DEFAULT '',
     created_at     TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
 );
 
--- 方案版本快照：每次生成 / 实测后重排都新增一版；旧 active 置为 retired
+-- 方案版本快照：每次生成 / 数据变更 / 实钻登记后重算都新增一版；旧 active 置 retired
 CREATE TABLE IF NOT EXISTS plan (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    board_id          INTEGER NOT NULL REFERENCES board(id) ON DELETE CASCADE,
+    workbench_id      INTEGER NOT NULL REFERENCES workbench(id) ON DELETE CASCADE,
     version           INTEGER NOT NULL,
     status            TEXT    NOT NULL CHECK (status IN ('active','retired','infeasible')),
     source            TEXT    NOT NULL DEFAULT 'generate',
     message           TEXT    NOT NULL DEFAULT '',
-    combos_json       TEXT    NOT NULL DEFAULT '[]',
-    choice_json       TEXT    NOT NULL DEFAULT '{}',
-    report_json       TEXT,
-    diagnostics_json  TEXT    NOT NULL DEFAULT '[]',
-    meta_json         TEXT    NOT NULL DEFAULT '{}',
-    min_residual_mm   REAL,
+    result_json       TEXT    NOT NULL DEFAULT '{}',
+    max_total         INTEGER,
+    fixed_total       INTEGER,
+    max_moves         INTEGER,
     retired_reason    TEXT    NOT NULL DEFAULT '',
     created_at        TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
-    UNIQUE (board_id, version)
+    UNIQUE (workbench_id, version)
 );
 
-CREATE INDEX IF NOT EXISTS idx_strip_board ON strip(board_id);
-CREATE INDEX IF NOT EXISTS idx_hole_board ON hole(board_id);
-CREATE INDEX IF NOT EXISTS idx_hole_strip ON hole(strip_id);
-CREATE INDEX IF NOT EXISTS idx_plan_board ON plan(board_id, version);
-CREATE INDEX IF NOT EXISTS idx_audit_hole ON depth_audit(hole_id);
+CREATE INDEX IF NOT EXISTS idx_hw_wb ON hardware(workbench_id);
+CREATE INDEX IF NOT EXISTS idx_hole_wb ON hole(workbench_id);
+CREATE INDEX IF NOT EXISTS idx_audit_hole ON drill_audit(hole_id);
+CREATE INDEX IF NOT EXISTS idx_plan_wb ON plan(workbench_id, version);
 """
 
 
@@ -143,17 +135,15 @@ def parse_plan(row: sqlite3.Row | None) -> dict[str, Any] | None:
         return None
     return {
         "id": row["id"],
-        "board_id": row["board_id"],
+        "workbench_id": row["workbench_id"],
         "version": row["version"],
         "status": row["status"],
         "source": row["source"],
         "message": row["message"],
-        "combos": _parse_json(row["combos_json"], []),
-        "choice": _parse_json(row["choice_json"], {}),
-        "report": _parse_json(row["report_json"], None),
-        "diagnostics": _parse_json(row["diagnostics_json"], []),
-        "meta": _parse_json(row["meta_json"], {}),
-        "min_residual_mm": row["min_residual_mm"],
+        "result": _parse_json(row["result_json"], {}),
+        "max_total": row["max_total"],
+        "fixed_total": row["fixed_total"],
+        "max_moves": row["max_moves"],
         "retired_reason": row["retired_reason"],
         "created_at": row["created_at"],
     }
@@ -166,191 +156,240 @@ def plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
         "status": plan["status"],
         "source": plan["source"],
         "message": plan["message"],
-        "min_residual_mm": plan["min_residual_mm"],
+        "max_total": plan["max_total"],
+        "fixed_total": plan["fixed_total"],
+        "max_moves": plan["max_moves"],
         "retired_reason": plan["retired_reason"],
         "created_at": plan["created_at"],
-        "total_assignments": plan.get("meta", {}).get("total_assignments"),
     }
 
 
-def load_board(conn: sqlite3.Connection, board_id: int) -> dict[str, Any] | None:
-    brow = conn.execute("SELECT * FROM board WHERE id = ?", (board_id,)).fetchone()
+def _hole_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "face": row["face"],
+        "seq": row["seq"],
+        "x_mm": row["x_mm"],
+        "y_mm": row["y_mm"],
+        "diameter_mm": row["diameter_mm"],
+        "drilled": bool(row["drilled"]),
+        "drilled_at": row["drilled_at"],
+    }
+
+
+def _hardware_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "face": row["face"],
+        "lo_mm": row["lo_mm"],
+        "hi_mm": row["hi_mm"],
+    }
+
+
+def load_workbench(conn: sqlite3.Connection, workbench_id: int) -> dict[str, Any] | None:
+    brow = conn.execute("SELECT * FROM workbench WHERE id = ?", (workbench_id,)).fetchone()
     if brow is None:
         return None
-    board = {
+    wb = {
         "id": brow["id"],
         "name": brow["name"],
         "width_mm": brow["width_mm"],
         "height_mm": brow["height_mm"],
-        "thickness_mm": brow["thickness_mm"],
+        "batten_width_mm": brow["batten_width_mm"],
         "created_at": brow["created_at"],
         "updated_at": brow["updated_at"],
-        "strips": [],
+        "hardware": [],
+        "holes": [],
     }
-    srows = conn.execute(
-        "SELECT * FROM strip WHERE board_id = ? ORDER BY seq ASC, id ASC", (board_id,)
-    ).fetchall()
-    for srow in srows:
-        strip = {
-            "id": srow["id"],
-            "seq": srow["seq"],
-            "face": srow["face"],
-            "label": srow["label"],
-            "created_at": srow["created_at"],
-            "holes": [],
-        }
-        hrows = conn.execute(
-            "SELECT * FROM hole WHERE strip_id = ? ORDER BY seq ASC, id ASC",
-            (srow["id"],),
-        ).fetchall()
-        for hrow in hrows:
-            strip["holes"].append({
-                "id": hrow["id"],
-                "seq": hrow["seq"],
-                "x_mm": hrow["x_mm"],
-                "y_mm": hrow["y_mm"],
-                "diameter_mm": hrow["diameter_mm"],
-                "actual_depth_mm": hrow["actual_depth_mm"],
-                "actual_updated_at": hrow["actual_updated_at"],
-            })
-        board["strips"].append(strip)
-    return board
+    for hrow in conn.execute(
+        "SELECT * FROM hardware WHERE workbench_id = ? ORDER BY id ASC", (workbench_id,)
+    ):
+        wb["hardware"].append(_hardware_dict(hrow))
+    for hrow in conn.execute(
+        "SELECT * FROM hole WHERE workbench_id = ? ORDER BY face ASC, seq ASC, id ASC",
+        (workbench_id,),
+    ):
+        wb["holes"].append(_hole_dict(hrow))
+    return wb
 
 
-def list_boards(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+def list_workbenches(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
-        SELECT b.*,
-               (SELECT COUNT(*) FROM strip s WHERE s.board_id = b.id) AS strip_count,
-               (SELECT COUNT(*) FROM hole h WHERE h.board_id = b.id) AS hole_count,
-               (SELECT p.status FROM plan p WHERE p.board_id = b.id
+        SELECT w.*,
+               (SELECT COUNT(*) FROM hardware h WHERE h.workbench_id = w.id) AS hardware_count,
+               (SELECT COUNT(*) FROM hole h WHERE h.workbench_id = w.id) AS hole_count,
+               (SELECT SUM(h.drilled) FROM hole h WHERE h.workbench_id = w.id) AS drilled_count,
+               (SELECT p.status FROM plan p WHERE p.workbench_id = w.id
                   ORDER BY version DESC, id DESC LIMIT 1) AS latest_plan_status,
-               (SELECT p.min_residual_mm FROM plan p WHERE p.board_id = b.id
-                  ORDER BY version DESC, id DESC LIMIT 1) AS latest_min_residual
-        FROM board b
-        ORDER BY b.id DESC
+               (SELECT p.max_total FROM plan p WHERE p.workbench_id = w.id
+                  ORDER BY version DESC, id DESC LIMIT 1) AS latest_max_total,
+               (SELECT p.fixed_total FROM plan p WHERE p.workbench_id = w.id
+                  ORDER BY version DESC, id DESC LIMIT 1) AS latest_fixed_total
+        FROM workbench w
+        ORDER BY w.id DESC
         """
     ).fetchall()
     return [dict(r) for r in rows]
 
 
-def board_detail(conn: sqlite3.Connection, board_id: int) -> dict[str, Any] | None:
-    board = load_board(conn, board_id)
-    if board is None:
+def workbench_detail(conn: sqlite3.Connection, workbench_id: int) -> dict[str, Any] | None:
+    wb = load_workbench(conn, workbench_id)
+    if wb is None:
         return None
     plan_rows = conn.execute(
-        "SELECT * FROM plan WHERE board_id = ? ORDER BY version DESC, id DESC",
-        (board_id,),
+        "SELECT * FROM plan WHERE workbench_id = ? ORDER BY version DESC, id DESC",
+        (workbench_id,),
     ).fetchall()
     plans = [parse_plan(r) for r in plan_rows]
-    board["plans"] = [plan_summary(p) for p in plans]
-    board["plan"] = plans[0] if plans else None
+    wb["plans"] = [plan_summary(p) for p in plans]
+    wb["plan"] = plans[0] if plans else None
     audits = conn.execute(
         """
-        SELECT a.*, h.seq AS hole_seq, h.strip_id, s.label AS strip_label, s.face
-        FROM depth_audit a
+        SELECT a.*, h.face, h.seq AS hole_seq
+        FROM drill_audit a
         JOIN hole h ON h.id = a.hole_id
-        JOIN strip s ON s.id = h.strip_id
-        WHERE h.board_id = ?
+        WHERE h.workbench_id = ?
         ORDER BY a.id DESC
         LIMIT 200
         """,
-        (board_id,),
+        (workbench_id,),
     ).fetchall()
-    board["depth_audits"] = [dict(r) for r in audits]
-    return board
+    wb["drill_audits"] = [dict(r) for r in audits]
+    return wb
+
+
+# ---------------------------------------------------------------------------
+# 引擎输入适配：把数据库记录转成引擎期望的 payload
+# ---------------------------------------------------------------------------
+def to_engine_payload(wb: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": wb.get("name"),
+        "width_mm": wb["width_mm"],
+        "height_mm": wb["height_mm"],
+        "batten_width_mm": wb["batten_width_mm"],
+        "hardware": [
+            {"face": hw["face"], "lo_mm": hw["lo_mm"], "hi_mm": hw["hi_mm"]}
+            for hw in wb.get("hardware", [])
+        ],
+        "holes": [
+            {
+                "id": h.get("id"), "face": h["face"], "seq": h["seq"],
+                "x_mm": h["x_mm"], "y_mm": h["y_mm"],
+                "diameter_mm": h["diameter_mm"], "drilled": bool(h.get("drilled")),
+            }
+            for h in wb.get("holes", [])
+        ],
+    }
 
 
 # ---------------------------------------------------------------------------
 # 写操作
 # ---------------------------------------------------------------------------
-def create_board(conn: sqlite3.Connection, data: dict[str, Any]) -> int:
+def create_workbench(conn: sqlite3.Connection, data: dict[str, Any]) -> int:
     cur = conn.execute(
-        "INSERT INTO board (name, width_mm, height_mm, thickness_mm) VALUES (?, ?, ?, ?)",
+        "INSERT INTO workbench (name, width_mm, height_mm, batten_width_mm) "
+        "VALUES (?, ?, ?, ?)",
         (
-            str(data.get("name") or "未命名展板"),
+            str(data.get("name") or "未命名工作台"),
             float(data["width_mm"]),
             float(data["height_mm"]),
-            float(data["thickness_mm"]),
+            float(data["batten_width_mm"]),
         ),
     )
-    board_id = int(cur.lastrowid)
-    for si, strip in enumerate(data.get("strips", []), start=1):
-        label = str(strip.get("label") or f"挂条{si}")
-        scur = conn.execute(
-            "INSERT INTO strip (board_id, seq, face, label) VALUES (?, ?, ?, ?)",
-            (board_id, si, strip["face"], label),
-        )
-        strip_id = int(scur.lastrowid)
-        for hi, hole in enumerate(strip["holes"], start=1):
-            conn.execute(
-                """
-                INSERT INTO hole (strip_id, board_id, seq, x_mm, y_mm, diameter_mm)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    strip_id, board_id, hi,
-                    float(hole["x_mm"]), float(hole["y_mm"]), float(hole["diameter_mm"]),
-                ),
-            )
-    conn.commit()
-    return board_id
-
-
-def add_strip(conn: sqlite3.Connection, board_id: int, strip: dict[str, Any]) -> int:
-    row = conn.execute(
-        "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM strip WHERE board_id = ?",
-        (board_id,),
-    ).fetchone()
-    seq = int(row["next_seq"])
-    label = str(strip.get("label") or f"挂条{seq}")
-    cur = conn.execute(
-        "INSERT INTO strip (board_id, seq, face, label) VALUES (?, ?, ?, ?)",
-        (board_id, seq, strip["face"], label),
-    )
-    strip_id = int(cur.lastrowid)
-    for hi, hole in enumerate(strip["holes"], start=1):
+    wid = int(cur.lastrowid)
+    for hw in data.get("hardware", []):
         conn.execute(
-            """
-            INSERT INTO hole (strip_id, board_id, seq, x_mm, y_mm, diameter_mm)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (strip_id, board_id, hi,
-             float(hole["x_mm"]), float(hole["y_mm"]), float(hole["diameter_mm"])),
+            "INSERT INTO hardware (workbench_id, face, lo_mm, hi_mm) VALUES (?, ?, ?, ?)",
+            (wid, hw["face"], float(hw["lo_mm"]), float(hw["hi_mm"])),
+        )
+    for h in data.get("holes", []):
+        seq = _next_hole_seq(conn, wid, h["face"], h.get("seq"))
+        conn.execute(
+            "INSERT INTO hole (workbench_id, face, seq, x_mm, y_mm, diameter_mm) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (wid, h["face"], seq, float(h["x_mm"]), float(h["y_mm"]),
+             float(h["diameter_mm"])),
         )
     conn.commit()
-    return strip_id
+    return wid
 
 
-def delete_strip(conn: sqlite3.Connection, strip_id: int) -> int | None:
-    row = conn.execute("SELECT board_id FROM strip WHERE id = ?", (strip_id,)).fetchone()
+def _next_hole_seq(conn: sqlite3.Connection, wid: int, face: str,
+                   explicit: Any = None) -> int:
+    if explicit is not None:
+        return int(explicit)
+    row = conn.execute(
+        "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM hole "
+        "WHERE workbench_id = ? AND face = ?",
+        (wid, face),
+    ).fetchone()
+    return int(row["next_seq"])
+
+
+def add_hardware(conn: sqlite3.Connection, wid: int, hw: dict[str, Any]) -> int:
+    cur = conn.execute(
+        "INSERT INTO hardware (workbench_id, face, lo_mm, hi_mm) VALUES (?, ?, ?, ?)",
+        (wid, hw["face"], float(hw["lo_mm"]), float(hw["hi_mm"])),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def delete_hardware(conn: sqlite3.Connection, hardware_id: int) -> int | None:
+    row = conn.execute(
+        "SELECT workbench_id FROM hardware WHERE id = ?", (hardware_id,)
+    ).fetchone()
     if row is None:
         return None
-    conn.execute("DELETE FROM strip WHERE id = ?", (strip_id,))
+    conn.execute("DELETE FROM hardware WHERE id = ?", (hardware_id,))
     conn.commit()
-    return int(row["board_id"])
+    return int(row["workbench_id"])
 
 
-def delete_board(conn: sqlite3.Connection, board_id: int) -> bool:
-    cur = conn.execute("DELETE FROM board WHERE id = ?", (board_id,))
+def add_hole(conn: sqlite3.Connection, wid: int, hole: dict[str, Any]) -> int:
+    seq = _next_hole_seq(conn, wid, hole["face"], hole.get("seq"))
+    cur = conn.execute(
+        "INSERT INTO hole (workbench_id, face, seq, x_mm, y_mm, diameter_mm) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (wid, hole["face"], seq, float(hole["x_mm"]), float(hole["y_mm"]),
+         float(hole["diameter_mm"])),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def delete_hole(conn: sqlite3.Connection, hole_id: int) -> int | None:
+    row = conn.execute(
+        "SELECT workbench_id FROM hole WHERE id = ?", (hole_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    conn.execute("DELETE FROM hole WHERE id = ?", (hole_id,))
+    conn.commit()
+    return int(row["workbench_id"])
+
+
+def delete_workbench(conn: sqlite3.Connection, wid: int) -> bool:
+    cur = conn.execute("DELETE FROM workbench WHERE id = ?", (wid,))
     conn.commit()
     return cur.rowcount > 0
 
 
-def update_board_dims(conn: sqlite3.Connection, board_id: int, data: dict[str, Any]) -> None:
+def update_workbench(conn: sqlite3.Connection, wid: int, data: dict[str, Any]) -> None:
     conn.execute(
         """
-        UPDATE board SET name = COALESCE(?, name),
-                          width_mm = COALESCE(?, width_mm),
-                          height_mm = COALESCE(?, height_mm),
-                          thickness_mm = COALESCE(?, thickness_mm),
-                          updated_at = datetime('now','localtime')
+        UPDATE workbench SET name = COALESCE(?, name),
+                             width_mm = COALESCE(?, width_mm),
+                             height_mm = COALESCE(?, height_mm),
+                             batten_width_mm = COALESCE(?, batten_width_mm),
+                             updated_at = datetime('now','localtime')
         WHERE id = ?
         """,
         (
             data.get("name"),
-            data.get("width_mm"), data.get("height_mm"), data.get("thickness_mm"),
-            board_id,
+            data.get("width_mm"), data.get("height_mm"), data.get("batten_width_mm"),
+            wid,
         ),
     )
     conn.commit()
@@ -360,33 +399,32 @@ def get_hole(conn: sqlite3.Connection, hole_id: int) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM hole WHERE id = ?", (hole_id,)).fetchone()
 
 
-def record_actual_depth(conn: sqlite3.Connection, hole_id: int,
-                        depth: float, note: str = "") -> tuple[str, float | None]:
-    """回填实钻深度。返回 (状态, 旧值)；状态为 ok / not_found / not_deeper。"""
+def mark_hole_drilled(conn: sqlite3.Connection, hole_id: int,
+                      note: str = "") -> str:
+    """登记实钻（幂等：已登记返回 already）。返回 ok / already / not_found。"""
     row = get_hole(conn, hole_id)
     if row is None:
-        return "not_found", None
-    old = row["actual_depth_mm"]
-    if old is not None and depth + engine.EPS < float(old):
-        return "not_deeper", float(old)
+        return "not_found"
+    if row["drilled"]:
+        return "already"
     conn.execute(
-        "UPDATE hole SET actual_depth_mm = ?, "
-        "actual_updated_at = datetime('now','localtime') WHERE id = ?",
-        (depth, hole_id),
+        "UPDATE hole SET drilled = 1, drilled_at = datetime('now','localtime') "
+        "WHERE id = ?",
+        (hole_id,),
     )
     conn.execute(
-        "INSERT INTO depth_audit (hole_id, depth_mm, old_depth_mm, note) VALUES (?, ?, ?, ?)",
-        (hole_id, depth, old, note),
+        "INSERT INTO drill_audit (hole_id, note) VALUES (?, ?)",
+        (hole_id, note),
     )
     conn.commit()
-    return "ok", (float(old) if old is not None else None)
+    return "ok"
 
 
-def retire_active_plans(conn: sqlite3.Connection, board_id: int, reason: str) -> int:
+def retire_active_plans(conn: sqlite3.Connection, wid: int, reason: str) -> int:
     cur = conn.execute(
         "UPDATE plan SET status = 'retired', retired_reason = ? "
-        "WHERE board_id = ? AND status = 'active'",
-        (reason, board_id),
+        "WHERE workbench_id = ? AND status = 'active'",
+        (reason, wid),
     )
     conn.commit()
     return cur.rowcount
@@ -397,34 +435,31 @@ def get_plan(conn: sqlite3.Connection, plan_id: int) -> dict[str, Any] | None:
     return parse_plan(row)
 
 
-def insert_plan(conn: sqlite3.Connection, board_id: int, result: dict[str, Any],
+def insert_plan(conn: sqlite3.Connection, wid: int, result: dict[str, Any],
                 source: str) -> dict[str, Any]:
     row = conn.execute(
-        "SELECT COALESCE(MAX(version), 0) + 1 AS v FROM plan WHERE board_id = ?",
-        (board_id,),
+        "SELECT COALESCE(MAX(version), 0) + 1 AS v FROM plan WHERE workbench_id = ?",
+        (wid,),
     ).fetchone()
     version = int(row["v"])
     status = "active" if result["feasible"] else "infeasible"
-    report = result.get("report")
+    sm = result.get("scheme_max_each", {})
+    sf = result.get("scheme_fixed", {})
     cur = conn.execute(
         """
-        INSERT INTO plan (board_id, version, status, source, message, combos_json,
-                          choice_json, report_json, diagnostics_json, meta_json,
-                          min_residual_mm)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO plan (workbench_id, version, status, source, message, result_json,
+                          max_total, fixed_total, max_moves)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
-            board_id, version, status, source, result.get("message", ""),
-            json.dumps(result.get("combos", []), ensure_ascii=False),
-            json.dumps(result.get("choice", {}), ensure_ascii=False),
-            json.dumps(report, ensure_ascii=False) if report is not None else None,
-            json.dumps(result.get("diagnostics", []), ensure_ascii=False),
-            json.dumps({
-                "total_assignments": result.get("total_assignments"),
-            }, ensure_ascii=False),
-            report.get("min_residual_mm") if report else None,
+            wid, version, status, source, result.get("message", ""),
+            json.dumps(result, ensure_ascii=False),
+            sm.get("total_drillable") if sm.get("feasible") else None,
+            sf.get("total_drillable") if sf.get("feasible") else None,
+            sm.get("moves") if sm.get("feasible") else None,
         ),
     )
     plan_id = int(cur.lastrowid)
     conn.commit()
-    return parse_plan(conn.execute("SELECT * FROM plan WHERE id = ?", (plan_id,)).fetchone())  # type: ignore[return-value]
+    out = parse_plan(conn.execute("SELECT * FROM plan WHERE id = ?", (plan_id,)).fetchone())
+    return out  # type: ignore[return-value]

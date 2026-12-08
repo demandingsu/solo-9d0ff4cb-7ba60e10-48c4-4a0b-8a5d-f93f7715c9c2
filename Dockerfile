@@ -3,7 +3,7 @@ FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
-    DB_PATH=/data/board_depth.db
+    DB_PATH=/data/batten_plan.db
 
 WORKDIR /app
 

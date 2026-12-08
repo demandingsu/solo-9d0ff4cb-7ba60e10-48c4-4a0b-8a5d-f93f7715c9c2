@@ -1,40 +1,45 @@
-/* 展板双面挂条限深工作台 —— 原生 JS，无构建步骤 */
+/* 展板翻面钻孔 · 垫条摆放工作台 —— 原生 JS，无构建步骤 */
 'use strict';
 
 const DEMO_PAYLOAD = {
-  name: '演示展板 · 双面四挂条（28mm 板）',
-  width_mm: 1200, height_mm: 800, thickness_mm: 28,
-  strips: [
-    { face: 'front', label: '挂条1 · 正面上沿', holes: [
-      { x_mm: 200, y_mm: 200, diameter_mm: 8 },
-      { x_mm: 900, y_mm: 200, diameter_mm: 8 } ] },
-    { face: 'back', label: '挂条2 · 背面上沿', holes: [
-      { x_mm: 1000, y_mm: 200, diameter_mm: 8 },
-      { x_mm: 300, y_mm: 200, diameter_mm: 8 } ] },
-    { face: 'front', label: '挂条3 · 正面下沿', holes: [
-      { x_mm: 300, y_mm: 600, diameter_mm: 6 },
-      { x_mm: 700, y_mm: 600, diameter_mm: 6 } ] },
-    { face: 'back', label: '挂条4 · 背面下沿', holes: [
-      { x_mm: 897, y_mm: 601, diameter_mm: 6 },
-      { x_mm: 200, y_mm: 600, diameter_mm: 6 } ] },
+  name: '演示展板 · 双面垫条摆放（板宽1000 / 垫条60）',
+  width_mm: 1000, height_mm: 600, batten_width_mm: 60,
+  hardware: [
+    { face: 'front', lo_mm: 120, hi_mm: 200 },
+    { face: 'front', lo_mm: 820, hi_mm: 900 },
+    { face: 'back', lo_mm: 60, hi_mm: 140 },
+    { face: 'back', lo_mm: 700, hi_mm: 1000 },
+  ],
+  holes: [
+    { face: 'front', seq: 1, x_mm: 100, y_mm: 150, diameter_mm: 10 },
+    { face: 'front', seq: 2, x_mm: 300, y_mm: 150, diameter_mm: 10 },
+    { face: 'front', seq: 3, x_mm: 500, y_mm: 150, diameter_mm: 10 },
+    { face: 'front', seq: 4, x_mm: 635, y_mm: 150, diameter_mm: 10 },
+    { face: 'back', seq: 1, x_mm: 150, y_mm: 350, diameter_mm: 10 },
+    { face: 'back', seq: 2, x_mm: 350, y_mm: 350, diameter_mm: 10 },
+    { face: 'back', seq: 3, x_mm: 600, y_mm: 350, diameter_mm: 10 },
+    { face: 'back', seq: 4, x_mm: 895, y_mm: 350, diameter_mm: 10 },
   ],
 };
 
 const FACE_CN = { front: '正面', back: '背面' };
-const STATUS_CN = { active: '当前生效', retired: '已停用', infeasible: '排不出方案' };
+const STATUS_CN = { active: '当前生效', retired: '已停用', infeasible: '无可行摆法' };
 const SOURCE_CN = {
-  create: '首次生成', demo: '演示案例', actual_replan: '实测后重排',
-  generate: '重新排方案', regenerate: '变更后重排',
+  create: '首次计算', demo: '演示案例', drilled: '实钻后刷新',
+  generate: '重新计算', manual_regenerate: '手动重算',
+  update: '参数变更', hardware_change: '五金变更', hole_change: '孔位变更',
 };
 const RETIRE_REASON_CN = {
-  actual_updated: '实钻深度已更新，旧表自动停用',
-  manual_regenerate: '手动重新排方案',
-  board_updated: '展板参数已修改',
-  strips_changed: '挂条 / 孔位已变更',
+  'replan:drilled': '实钻登记后旧表自动停用',
+  'replan:manual_regenerate': '手动重新计算',
+  'replan:update': '工作台参数已修改',
+  'replan:hardware_change': '五金范围已变更',
+  'replan:hole_change': '孔位已变更',
+  'replan:create': '首次生成',
+  'replan:demo': '演示案例',
 };
 
-const state = { detail: null, plan: null, viewChoice: {}, viewReport: null, preview: false };
-
+const state = { detail: null, plan: null };
 const $ = (id) => document.getElementById(id);
 
 function esc(v) {
@@ -47,6 +52,7 @@ function fmt(n, digits = 1) {
   return String(Number(Number(n).toFixed(digits)));
 }
 function faceCn(f) { return FACE_CN[f] || f; }
+function holesText(nos) { return nos && nos.length ? nos.map((n) => `#${n}`).join('、') : '（无）'; }
 
 async function api(path, options = {}) {
   const opts = { method: options.method || 'GET', headers: {} };
@@ -72,87 +78,78 @@ function toast(msg, kind = '') {
   el.className = 'toast' + (kind ? ` toast-${kind}` : '');
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 3600);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 3800);
 }
 
 /* ================================================================ 录入表单 */
-let cardUid = 0;
+let rowUid = 0;
 
-function holeRowHtml(seq, h) {
-  h = h || {};
+function faceSeg(face, cls) {
   return `
-    <div class="hole-row">
-      <span class="hole-tag">孔${seq + 1}</span>
-      <label class="field"><span>孔心 X · 距该面所见左缘 (mm)</span>
-        <input type="number" class="h-x" min="0" step="1" inputmode="decimal"
-               value="${h.x_mm !== undefined ? esc(h.x_mm) : ''}" placeholder="如 200"></label>
-      <label class="field"><span>孔心 Y · 距该面所见上缘 (mm)</span>
-        <input type="number" class="h-y" min="0" step="1" inputmode="decimal"
-               value="${h.y_mm !== undefined ? esc(h.y_mm) : ''}" placeholder="如 200"></label>
-      <label class="field field-dia"><span>孔径 Ø (mm)</span>
-        <input type="number" class="h-d" min="0.1" step="0.5" inputmode="decimal"
-               value="${h.diameter_mm !== undefined ? esc(h.diameter_mm) : ''}" placeholder="如 6"></label>
+    <div class="seg" role="group" aria-label="面别">
+      <button type="button" data-face="front" class="${face === 'front' ? 'active-front' : ''}">正面</button>
+      <button type="button" data-face="back" class="${face === 'back' ? 'active-back' : ''}">背面</button>
     </div>`;
 }
 
-function stripCardHtml(strip) {
-  strip = strip || {};
-  const face = strip.face || 'front';
-  const uid = `sc${++cardUid}`;
+function hwRowHtml(hw) {
+  hw = hw || {};
+  const face = hw.face || 'front';
   return `
-  <div class="strip-card ${face}" data-uid="${uid}" data-face="${face}">
-    <div class="strip-head">
-      <span class="strip-index">挂条 <b class="seq-num"></b></span>
-      <div class="seg" role="group" aria-label="面别">
-        <button type="button" data-face="front" class="${face === 'front' ? 'active-front' : ''}">正面</button>
-        <button type="button" data-face="back" class="${face === 'back' ? 'active-back' : ''}">背面</button>
-      </div>
-      <input class="strip-name" type="text" maxlength="40" placeholder="挂条名称（可选）"
-             value="${esc(strip.label || '')}">
-      <button type="button" class="btn btn-danger-ghost btn-mini btn-remove-strip">删除此挂条</button>
-    </div>
-    ${holeRowHtml(0, strip.holes ? strip.holes[0] : null)}
-    ${holeRowHtml(1, strip.holes ? strip.holes[1] : null)}
+  <div class="range-card ${face}" data-uid="hw${++rowUid}" data-face="${face}">
+    ${faceSeg(face)}
+    <label class="field"><span>左缘 lo (mm)</span>
+      <input type="number" class="hw-lo" min="0" step="1" value="${hw.lo_mm !== undefined ? esc(hw.lo_mm) : ''}" placeholder="如 120"></label>
+    <label class="field"><span>右缘 hi (mm)</span>
+      <input type="number" class="hw-hi" min="0" step="1" value="${hw.hi_mm !== undefined ? esc(hw.hi_mm) : ''}" placeholder="如 200"></label>
+    <button type="button" class="btn btn-danger-ghost btn-mini btn-remove">删除</button>
   </div>`;
 }
 
-function renumberStrips() {
-  const cards = [...$('stripEditor').querySelectorAll('.strip-card')];
-  cards.forEach((c, i) => { c.querySelector('.seq-num').textContent = i + 1; });
-  const n = cards.length;
-  const pill = $('stripCount');
-  pill.textContent = `${n} / ${16}`;
-  pill.classList.toggle('full', n >= 16);
-  $('btnAddStrip').disabled = n >= 16;
+function holeRowHtml(h) {
+  h = h || {};
+  const face = h.face || 'front';
+  return `
+  <div class="range-card hole-card ${face}" data-uid="hl${++rowUid}" data-face="${face}">
+    ${faceSeg(face)}
+    <label class="field"><span>孔心 X (mm)</span>
+      <input type="number" class="h-x" min="0" step="1" value="${h.x_mm !== undefined ? esc(h.x_mm) : ''}" placeholder="如 300"></label>
+    <label class="field"><span>孔心 Y (mm)</span>
+      <input type="number" class="h-y" min="0" step="1" value="${h.y_mm !== undefined ? esc(h.y_mm) : ''}" placeholder="如 150"></label>
+    <label class="field"><span>孔径 Ø (mm)</span>
+      <input type="number" class="h-d" min="0.1" step="0.5" value="${h.diameter_mm !== undefined ? esc(h.diameter_mm) : ''}" placeholder="如 10"></label>
+    <button type="button" class="btn btn-danger-ghost btn-mini btn-remove">删除</button>
+  </div>`;
 }
 
-function addStrip(strip) {
-  if ($('stripEditor').querySelectorAll('.strip-card').length >= 16) {
-    toast('最多 16 根挂条', 'error');
-    return;
-  }
-  $('stripEditor').insertAdjacentHTML('beforeend', stripCardHtml(strip));
-  renumberStrips();
+function recount() {
+  $('hwCount').textContent = `${$('hwEditor').querySelectorAll('.range-card').length} 段`;
+  $('holeCount').textContent = `${$('holeEditor').querySelectorAll('.range-card').length} 个`;
 }
+function addHwRow(hw) { $('hwEditor').insertAdjacentHTML('beforeend', hwRowHtml(hw)); recount(); }
+function addHoleRow(h) { $('holeEditor').insertAdjacentHTML('beforeend', holeRowHtml(h)); recount(); }
 
-function fillForm(payload) {
-  $('fName').value = payload.name || '未命名展板';
-  $('fWidth').value = payload.width_mm;
-  $('fHeight').value = payload.height_mm;
-  $('fThickness').value = payload.thickness_mm;
-  $('stripEditor').innerHTML = '';
-  (payload.strips || []).forEach((s) => addStrip(s));
-  if (!payload.strips || payload.strips.length === 0) { addStrip(); addStrip(); }
-  renumberStrips();
+function fillForm(p) {
+  $('fName').value = p.name || '未命名工作台';
+  $('fWidth').value = p.width_mm;
+  $('fHeight').value = p.height_mm;
+  $('fBatten').value = p.batten_width_mm;
+  $('hwEditor').innerHTML = '';
+  $('holeEditor').innerHTML = '';
+  (p.hardware || []).forEach(addHwRow);
+  (p.holes || []).forEach(addHoleRow);
+  if (!(p.hardware || []).length) { addHwRow(); addHwRow(); }
+  if (!(p.holes || []).length) { addHoleRow(); addHoleRow(); }
+  recount();
   $('formErrors').hidden = true;
 }
 
 function resetForm() {
   fillForm({
-    name: '未命名展板', width_mm: 1200, height_mm: 800, thickness_mm: 28,
-    strips: [{ face: 'front' }, { face: 'front' }],
+    name: '未命名工作台', width_mm: 1000, height_mm: 600, batten_width_mm: 60,
+    hardware: [{ face: 'front' }, { face: 'back' }],
+    holes: [{ face: 'front' }, { face: 'back' }],
   });
-  document.querySelectorAll('#boardForm input.invalid').forEach((i) => i.classList.remove('invalid'));
 }
 
 function setFormErrors(errors) {
@@ -163,130 +160,105 @@ function setFormErrors(errors) {
 }
 
 function collectForm() {
-  document.querySelectorAll('#boardForm input.invalid').forEach((i) => i.classList.remove('invalid'));
   const errors = [];
-  const num = (el, label, { positive = true } = {}) => {
+  const num = (el, label, { nonNeg = false } = {}) => {
     const raw = el.value.trim();
     const v = Number(raw);
     if (raw === '' || !Number.isFinite(v)) { errors.push(`${label}必须填写数字`); el.classList.add('invalid'); return null; }
-    if (positive && v <= 0) { errors.push(`${label}必须大于 0`); el.classList.add('invalid'); return null; }
+    if (nonNeg ? v < 0 : v <= 0) { errors.push(`${label}${nonNeg ? '不能为负' : '必须大于 0'}`); el.classList.add('invalid'); return null; }
     return v;
   };
-  const name = $('fName').value.trim() || '未命名展板';
+  const name = $('fName').value.trim() || '未命名工作台';
   const width = num($('fWidth'), '板宽');
   const height = num($('fHeight'), '板高');
-  const thickness = num($('fThickness'), '板厚');
+  const batten = num($('fBatten'), '垫条宽度');
 
-  const strips = [];
-  const cards = [...$('stripEditor').querySelectorAll('.strip-card')];
-  if (cards.length === 0) errors.push('至少添加 1 根挂条（每根含 2 个孔）');
-  cards.forEach((card, si) => {
-    const face = card.dataset.face;
-    const label = card.querySelector('.strip-name').value.trim();
-    const rows = [...card.querySelectorAll('.hole-row')];
-    const holes = rows.map((row, hi) => {
-      const xEl = row.querySelector('.h-x'), yEl = row.querySelector('.h-y'), dEl = row.querySelector('.h-d');
-      const x = num(xEl, `挂条${si + 1} 孔${hi + 1} X`);
-      const y = num(yEl, `挂条${si + 1} 孔${hi + 1} Y`);
-      const d = num(dEl, `挂条${si + 1} 孔${hi + 1} 孔径`);
-      return { x_mm: x, y_mm: y, diameter_mm: d };
-    });
-    strips.push({ face, label, holes });
+  const hardware = [];
+  $('hwEditor').querySelectorAll('.range-card').forEach((card) => {
+    const lo = num(card.querySelector('.hw-lo'), '五金左缘', { nonNeg: true });
+    const hi = num(card.querySelector('.hw-hi'), '五金右缘', { nonNeg: true });
+    hardware.push({ face: card.dataset.face, lo_mm: lo, hi_mm: hi });
+  });
+  const holes = [];
+  $('holeEditor').querySelectorAll('.range-card').forEach((card) => {
+    const x = num(card.querySelector('.h-x'), '孔心 X', { nonNeg: true });
+    const y = num(card.querySelector('.h-y'), '孔心 Y', { nonNeg: true });
+    const d = num(card.querySelector('.h-d'), '孔径');
+    holes.push({ face: card.dataset.face, x_mm: x, y_mm: y, diameter_mm: d });
   });
   if (errors.length) { setFormErrors(errors); return null; }
   setFormErrors([]);
-  return { name, width_mm: width, height_mm: height, thickness_mm: thickness, strips };
+  return { name, width_mm: width, height_mm: height, batten_width_mm: batten, hardware, holes };
 }
 
-/* ================================================================ 展板列表 */
-async function loadBoards(selectId) {
-  const listEl = $('boardList');
+/* ================================================================ 列表 */
+async function loadWorkbenches(selectId) {
+  const listEl = $('wbList');
   try {
-    const data = await api('/api/boards');
-    state.boards = data.boards || [];
-    if (state.boards.length === 0) {
-      listEl.innerHTML = '<p class="muted">还没有保存的展板。录入后点「保存并生成限深方案」，或使用右上角演示按钮。</p>';
+    const data = await api('/api/workbenches');
+    const items = data.workbenches || [];
+    if (!items.length) {
+      listEl.innerHTML = '<p class="muted">还没有保存的工作台。录入后点「保存并计算两套摆法」，或使用右上角演示按钮。</p>';
       return;
     }
-    listEl.innerHTML = state.boards.map((b) => {
+    listEl.innerHTML = items.map((b) => {
       let badge = '';
       if (b.latest_plan_status === 'active') {
-        badge = `<span class="badge badge-active">最薄 ${fmt(b.latest_min_residual)} mm</span>`;
+        badge = `<span class="badge badge-active">方案一 ${b.latest_max_total ?? '—'} 孔 · 不挪 ${b.latest_fixed_total ?? '—'} 孔</span>`;
       } else if (b.latest_plan_status === 'infeasible') {
-        badge = '<span class="badge badge-infeasible">排不出方案</span>';
-      } else if (b.latest_plan_status === 'retired') {
-        badge = '<span class="badge badge-retired">旧表已停用</span>';
+        badge = '<span class="badge badge-infeasible">摆不成</span>';
       }
       return `
-      <button type="button" class="board-item ${state.detail && state.detail.id === b.id ? 'active' : ''}" data-board="${b.id}">
+      <button type="button" class="board-item ${state.detail && state.detail.id === b.id ? 'active' : ''}" data-wb="${b.id}">
         <span>
           <span class="b-name">${esc(b.name)}</span><br>
-          <span class="b-meta">${fmt(b.width_mm, 0)}×${fmt(b.height_mm, 0)}×${fmt(b.thickness_mm)} mm ·
-            ${b.strip_count} 挂条 · ${b.hole_count} 孔</span>
+          <span class="b-meta">板宽 ${fmt(b.width_mm, 0)} × 垫条 ${fmt(b.batten_width_mm, 0)} mm ·
+            ${b.hardware_count} 段五金 · ${b.hole_count} 孔（已钻 ${b.drilled_count || 0}）</span>
         </span>
         <span class="b-badges">${badge}</span>
       </button>`;
     }).join('');
-    if (selectId) await openBoard(selectId);
+    if (selectId) await openWorkbench(selectId);
   } catch (err) {
-    listEl.innerHTML = `<p class="muted">展板列表加载失败：${esc(err.message)}</p>`;
+    listEl.innerHTML = `<p class="muted">工作台列表加载失败：${esc(err.message)}</p>`;
   }
 }
 
 /* ================================================================ 工作台渲染 */
-async function openBoard(id) {
+async function openWorkbench(id) {
   try {
-    const data = await api(`/api/boards/${id}`);
-    renderDetail(data.board);
+    const data = await api(`/api/workbenches/${id}`);
+    renderDetail(data.workbench);
     document.querySelectorAll('.board-item').forEach((el) =>
-      el.classList.toggle('active', Number(el.dataset.board) === id));
-  } catch (err) {
-    toast(err.message, 'error');
-  }
+      el.classList.toggle('active', Number(el.dataset.wb) === id));
+  } catch (err) { toast(err.message, 'error'); }
 }
 
 function renderDetail(b) {
   state.detail = b;
   state.plan = b.plan || null;
-  state.viewChoice = state.plan ? { ...state.plan.choice } : {};
-  state.viewReport = state.plan ? state.plan.report : null;
-  state.preview = false;
-
   $('emptyState').hidden = true;
   $('workspace').hidden = false;
   $('wsTitle').textContent = b.name;
-  const holeCount = b.strips.reduce((n, s) => n + s.holes.length, 0);
   $('wsMeta').textContent =
-    `宽 ${fmt(b.width_mm, 0)} × 高 ${fmt(b.height_mm, 0)} × 厚 ${fmt(b.thickness_mm)} mm · ` +
-    `${b.strips.length} 根挂条 · ${holeCount} 个孔 · 最近更新 ${b.updated_at || b.created_at}`;
-
+    `板宽 ${fmt(b.width_mm, 0)} × 板高 ${fmt(b.height_mm, 0)} mm · 单根垫条宽 ${fmt(b.batten_width_mm, 0)} mm · ` +
+    `${b.hardware.length} 段五金 · ${b.holes.length} 个孔（已钻 ${b.holes.filter((h) => h.drilled).length}）· 更新于 ${b.updated_at || b.created_at}`;
   renderAlert();
   renderDiagram(b);
-  renderPlan();
+  renderSchemes(b);
+  renderHoleTable(b);
   renderHistory(b.plans || []);
-  renderAudits(b.depth_audits || []);
+  renderAudits(b.drill_audits || []);
 }
 
 function renderAlert() {
   const box = $('planAlert');
   const p = state.plan;
-  box.hidden = true;
-  box.className = 'alert';
-  if (!p) {
-    box.classList.add('alert-warn');
-    box.innerHTML = '该展板还没有方案，请点击「重新排方案」。';
-    box.hidden = false;
-    return;
-  }
+  box.hidden = true; box.className = 'alert';
+  if (!p) { box.classList.add('alert-warn'); box.textContent = '该工作台还没有方案，请点「重新计算」。'; box.hidden = false; return; }
   if (p.status === 'infeasible') {
     box.classList.add('alert-error');
-    const diags = (p.diagnostics || []).map((d) => `<li>${esc(d)}</li>`).join('');
-    box.innerHTML = `<b>⚠ 排不出满足「余厚严格为正」的方案，实测数据已照常保存。</b>
-      <div>${esc(p.message)}</div>${diags ? `<ul>${diags}</ul>` : ''}`;
-    box.hidden = false;
-  } else if (p.status === 'retired') {
-    box.classList.add('alert-warn');
-    box.innerHTML = `<b>当前方案表已停用</b>（${esc(RETIRE_REASON_CN[p.retired_reason] || p.retired_reason || '已有新版本')}）。请查看下方最新版本。`;
+    box.innerHTML = `<b>⚠ 两套摆法都摆不成（或当前无任何可行摆放），但数据已保存。</b><div>${esc(p.message)}</div>`;
     box.hidden = false;
   } else {
     box.classList.add('alert-ok');
@@ -295,263 +267,169 @@ function renderAlert() {
   }
 }
 
-/* ------------------------------------------------------------ SVG 投影图 */
-function flatHoles(b) {
-  const out = [];
-  b.strips.forEach((s, si) => {
-    s.holes.forEach((h, hi) => {
-      out.push({
-        ...h,
-        face: s.face,
-        stripLabel: s.label || `挂条${s.seq || si + 1}`,
-        seq: h.seq || hi + 1,
-        key: `h${h.id}`,
-        short: `${s.seq || si + 1}${s.face === 'front' ? '正' : '背'}${h.seq || hi + 1}`,
-      });
+/* ------------------------------------------------------------ SVG 布置图 */
+function renderDiagram(b) {
+  const W = b.width_mm;
+  const VW = 820, PAD = 28, bandH = 34, gap = 18;
+  const scale = (VW - 2 * PAD) / W;
+  const X = (x) => PAD + x * scale;
+  const p = state.plan && state.plan.result ? state.plan.result : null;
+  const sm = p ? p.scheme_max_each : null;
+  const sf = p ? p.scheme_fixed : null;
+
+  const bands = [
+    { key: 'front', label: '正面（所见左缘）', y: 30 },
+    { key: 'back', label: '背面（所见左缘）', y: 30 + bandH + gap },
+  ];
+  let svg = `<svg viewBox="0 0 ${VW} ${30 + (bandH + gap) * 2 + 150}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="两面五金与孔口横向布置图">`;
+  const midPx = X(W / 2);
+
+  bands.forEach((band) => {
+    const y = band.y;
+    svg += `<text x="${PAD}" y="${y - 8}" font-size="12" font-weight="700" fill="#334155">${esc(band.label)}</text>`;
+    svg += `<rect x="${PAD}" y="${y}" width="${W * scale}" height="${bandH}" rx="4" fill="#f8fafc" stroke="#cbd5e1"/>`;
+    // 中线
+    svg += `<line x1="${midPx}" y1="${y}" x2="${midPx}" y2="${y + bandH}" stroke="#94a3b8" stroke-dasharray="4 3"/>`;
+    // 五金块
+    b.hardware.filter((hw) => hw.face === band.key).forEach((hw) => {
+      const cls = band.key === 'front' ? 'hw-front' : 'hw-back';
+      svg += `<rect class="${cls}" x="${X(hw.lo_mm)}" y="${y + 3}" width="${(hw.hi_mm - hw.lo_mm) * scale}" height="${bandH - 6}" rx="3"/>`;
+    });
+    // 孔口横向跨度（线段 + 中心圆点）
+    b.holes.filter((h) => h.face === band.key).forEach((h) => {
+      const r = h.diameter_mm / 2;
+      const lo = h.x_mm - r, hi = h.x_mm + r;
+      const cy = y + bandH / 2;
+      const color = band.key === 'front' ? '#1d4ed8' : '#c2410c';
+      svg += `<line x1="${X(lo)}" y1="${cy}" x2="${X(hi)}" y2="${cy}" stroke="${color}" stroke-width="2" opacity="0.85"/>`;
+      svg += `<circle cx="${X(h.x_mm)}" cy="${cy}" r="4.5" fill="${h.drilled ? '#fff' : color}" stroke="${color}" stroke-width="2"/>`;
+      svg += `<text x="${X(h.x_mm)}" y="${cy - 8}" font-size="9.5" font-weight="700" fill="${color}" text-anchor="middle">#${h.seq}</text>`;
     });
   });
-  return out;
-}
 
-function renderDiagram(b) {
-  const W = b.width_mm, H = b.height_mm;
-  const VW = 780, VH = 500, PAD = 34;
-  const scale = Math.min((VW - 2 * PAD) / W, (VH - 2 * PAD - 26) / H);
-  const ox = (VW - W * scale) / 2;
-  const oy = 30 + (VH - 30 - PAD - H * scale) / 2;
-  const X = (x) => ox + x * scale;
-  const Y = (y) => oy + y * scale;
-  const holes = flatHoles(b);
-  const proj = new Map();
-  holes.forEach((h) => {
-    const px = h.face === 'back' ? W - h.x_mm : h.x_mm;
-    proj.set(h.key, { x: px, y: h.y_mm });
-  });
-
-  // 正反重叠对
-  const overlaps = [];
-  for (let i = 0; i < holes.length; i++) {
-    for (let j = i + 1; j < holes.length; j++) {
-      const a = holes[i], c = holes[j];
-      if (a.face === c.face) continue;
-      const pa = proj.get(a.key), pc = proj.get(c.key);
-      const dist = Math.hypot(pa.x - pc.x, pa.y - pc.y);
-      const rs = (a.diameter_mm + c.diameter_mm) / 2;
-      if (dist <= rs + 1e-6) overlaps.push({ a, c, pa, pc });
-    }
+  // 垫条带：方案一两趟 + 方案二固定
+  const battenY = 30 + (bandH + gap) * 2 + 6;
+  const drawBatten = (label, l, r, bw, rowY, color) => {
+    svg += `<text x="${PAD}" y="${rowY + 13}" font-size="11" fill="#475569">${esc(label)}</text>`;
+    const tx = PAD + 96;
+    svg += `<rect x="${tx + l * scale}" y="${rowY}" width="${bw * scale}" height="16" rx="3" fill="${color}" opacity="0.85"/>`;
+    svg += `<rect x="${tx + r * scale}" y="${rowY}" width="${bw * scale}" height="16" rx="3" fill="${color}" opacity="0.85"/>`;
+    svg += `<text x="${tx + l * scale + 2}" y="${rowY + 12}" font-size="9.5" fill="#fff">L ${fmt(l, 0)}</text>`;
+    svg += `<text x="${tx + r * scale + 2}" y="${rowY + 12}" font-size="9.5" fill="#fff">R ${fmt(r, 0)}</text>`;
+  };
+  let ry = battenY;
+  if (sm && sm.feasible) {
+    const bw = b.batten_width_mm;
+    drawBatten('方案一·正面朝上', sm.rounds.front.left_edge_mm, sm.rounds.front.right_edge_mm, bw, ry, '#475569'); ry += 24;
+    drawBatten('方案一·背面朝上', sm.rounds.back.left_edge_mm, sm.rounds.back.right_edge_mm, bw, ry, '#475569'); ry += 24;
   }
-
-  let svg = `<svg viewBox="0 0 ${VW} ${VH}" xmlns="http://www.w3.org/2000/svg" role="img"
-    aria-label="展板正反面孔位投影图">`;
-  svg += `<text x="${ox}" y="${oy - 10}" font-size="12" fill="#64748b">所见左上角 (0,0)</text>`;
-  svg += `<rect x="${ox}" y="${oy}" width="${W * scale}" height="${H * scale}" rx="4"
-    fill="#ffffff" stroke="#334155" stroke-width="2"/>`;
-  svg += `<text x="${ox + W * scale / 2}" y="${oy - 10}" font-size="13" font-weight="700" fill="#334155" text-anchor="middle">宽 ${fmt(W, 0)} mm</text>`;
-  svg += `<text x="${ox + W * scale + 8}" y="${oy + H * scale / 2}" font-size="13" font-weight="700" fill="#334155"
-    transform="rotate(90 ${ox + W * scale + 8} ${oy + H * scale / 2})" text-anchor="middle">高 ${fmt(H, 0)} mm</text>`;
-
-  overlaps.forEach((o) => {
-    svg += `<line x1="${X(o.pa.x)}" y1="${Y(o.pa.y)}" x2="${X(o.pc.x)}" y2="${Y(o.pc.y)}"
-      stroke="#dc2626" stroke-width="1.6" stroke-dasharray="5 3" opacity="0.85"/>`;
-    svg += `<circle cx="${X((o.pa.x + o.pc.x) / 2)}" cy="${Y((o.pa.y + o.pc.y) / 2)}" r="3.5" fill="#dc2626"/>`;
-  });
-
-  holes.forEach((h) => {
-    const p = proj.get(h.key);
-    const cx = X(p.x), cy = Y(p.y);
-    const rVis = Math.max(3.2, (h.diameter_mm / 2) * scale);
-    const isFront = h.face === 'front';
-    svg += `<circle cx="${cx}" cy="${cy}" r="${rVis}"
-      fill="${isFront ? 'rgba(29,78,216,.28)' : 'rgba(194,65,12,.22)'}"
-      stroke="${isFront ? '#1d4ed8' : '#c2410c'}" stroke-width="2"
-      ${isFront ? '' : 'stroke-dasharray="5 3"'}>`;
-    svg += `<title>${esc(h.stripLabel)} · ${faceCn(h.face)}孔${h.seq}｜X=${fmt(h.x_mm, 0)} Y=${fmt(h.y_mm, 0)} Ø${fmt(h.diameter_mm)}</title></circle>`;
-    svg += `<text x="${cx}" y="${cy - rVis - 4}" font-size="10.5" font-weight="700"
-      fill="${isFront ? '#1e40af' : '#9a3412'}" text-anchor="middle">${esc(h.short)}</text>`;
-  });
+  if (sf && sf.feasible) {
+    const bw = b.batten_width_mm;
+    drawBatten('方案二·两面固定', sf.left_edge_mm, sf.right_edge_mm, bw, ry, '#0f766e'); ry += 24;
+  }
   svg += `</svg>`;
   $('diagram').innerHTML = svg;
 }
 
-/* ------------------------------------------------------------ 方案与表格 */
-function comboDepthText(sc, combo) {
-  return sc.holes.map((h) => `孔${h.seq} ${fmt(combo.depths[h.key])}`).join(' / ') + ' mm';
+/* ------------------------------------------------------------ 两套方案 */
+function roundBlock(round, title) {
+  if (!round.feasible) {
+    const diag = (round.diagnostics || []).map((d) => `<li>${esc(d)}</li>`).join('');
+    return `<div class="round infeasible"><h4>${esc(title)} <span class="badge badge-infeasible">摆不成</span></h4>
+      <ul class="diag">${diag}</ul></div>`;
+  }
+  return `
+  <div class="round">
+    <h4>${esc(title)}</h4>
+    <div class="pos-grid">
+      <div><span>左垫条左缘</span><b>${fmt(round.left_edge_mm, 2)} mm</b></div>
+      <div><span>右垫条左缘</span><b>${fmt(round.right_edge_mm, 2)} mm</b></div>
+      <div><span>内沿开口</span><b>${fmt(round.inner_left_mm, 2)} ~ ${fmt(round.inner_right_mm, 2)} mm</b></div>
+      <div><span>本趟可钻</span><b class="big">${round.drillable_count} 孔</b></div>
+    </div>
+    <p class="holes-line">孔号：<b>${holesText(round.drillable_holes)}</b></p>
+  </div>`;
 }
 
-function renderPlan() {
-  const b = state.detail;
-  const p = state.plan;
-  const meta = $('optimizeMeta');
-  const summary = $('planSummary');
-  const choicesEl = $('stripChoices');
-  const tbody = $('holeTableBody');
-  const critEl = $('criticalList');
-  const hint = $('previewHint');
+function renderSchemes(b) {
+  const p = state.plan && state.plan.result ? state.plan.result : null;
+  const maxEl = $('schemeMax'), fixEl = $('schemeFixed');
+  if (!p) { maxEl.innerHTML = '<p class="muted">暂无方案。</p>'; fixEl.innerHTML = ''; return; }
+  const sm = p.scheme_max_each, sf = p.scheme_fixed;
 
-  if (!p || !p.combos || p.combos.length === 0) {
-    meta.textContent = '';
-    summary.innerHTML = '<p class="muted">暂无方案。</p>';
-    choicesEl.innerHTML = '';
-    tbody.innerHTML = '';
-    critEl.innerHTML = '';
-    hint.textContent = '';
-    return;
-  }
-
-  const bestChoice = p.choice || {};
-  const report = state.viewReport || p.report;
-  const choice = state.viewChoice;
-  const isPreview = state.preview;
-
-  meta.textContent = p.meta && p.meta.total_assignments
-    ? `共枚举 ${p.meta.total_assignments} 种选组（2^${p.combos.length}）` : '';
-
-  if (report) {
-    const good = report.feasible;
-    summary.innerHTML = `
-      <div class="plan-line">
-        <span class="big-num ${good ? '' : 'bad'}">${fmt(report.min_residual_mm, 2)}<small style="font-size:13px"> mm</small></span>
-        <div>
-          <b>${isPreview ? '手动预览选组' : '系统最优选组'}的全局最薄余厚${good ? '（严格为正 ✓）' : '（非正 ✗）'}</b><br>
-          <span class="muted">${esc(p.message)}</span>
-        </div>
-      </div>`;
-  } else {
-    summary.innerHTML = `<div class="plan-line"><span class="big-num bad">—</span>
-      <div><b>当前版本无可行选组</b><br><span class="muted">${esc(p.message)}</span></div></div>`;
-  }
-
-  choicesEl.innerHTML = p.combos.map((sc) => {
-    const bestIdx = Number(bestChoice[String(sc.strip_id)] ?? 0);
-    const curIdx = Number(choice[String(sc.strip_id)] ?? bestIdx ?? 0);
-    const cardCls = [];
-    if (!isPreview && curIdx === bestIdx && p.status === 'active') cardCls.push('selected-best');
-    if (isPreview) cardCls.push('preview');
-    return `
-    <div class="choice-card ${cardCls.join(' ')}" data-strip-card="${sc.strip_id}">
-      <h4>${esc(sc.label)}
-        <span class="face-tag ${sc.face}">${faceCn(sc.face)}</span>
-        ${!isPreview && curIdx === bestIdx && p.status === 'active' ? '<span class="co-tag best">系统最优</span>' : ''}
-        ${isPreview ? '<span class="co-tag preview">手动预览</span>' : ''}
-      </h4>
-      <div class="choice-options">
-        ${sc.combos.map((c) => {
-          const checked = curIdx === c.index ? 'checked' : '';
-          const isBestOpt = bestIdx === c.index;
-          return `
-          <label class="choice-opt">
-            <input type="radio" name="choice-${sc.strip_id}" data-strip="${sc.strip_id}"
-                   data-idx="${c.index}" ${checked} ${p.status === 'infeasible' ? 'disabled' : ''}>
-            <span>
-              <span class="co-name">${c.code}｜${esc(c.name.split('·')[1] || c.name.trim())}</span>
-              <span class="co-depths">${esc(comboDepthText(sc, c))}</span>
-            </span>
-            <span class="co-tag ${isBestOpt ? 'best' : ''}">${c.code}</span>
-          </label>`;
-        }).join('')}
+  $('maxMeta').textContent = sm.feasible
+    ? `翻面需挪 ${sm.moves} 根（${sm.moved_battens.length ? sm.moved_battens.join('、') : '无需挪动'}）· 两面合计 ${sm.total_drillable} 孔`
+    : '该方案摆不成';
+  if (sm.feasible) {
+    maxEl.innerHTML = `
+      <div class="rounds-two">
+        ${roundBlock(sm.rounds.front, '正面朝上（背面五金朝下）')}
+        ${roundBlock(sm.rounds.back, '背面朝上（正面五金朝下）')}
       </div>
-    </div>`;
-  }).join('');
-
-  // 孔表（以数据库孔为准，合并两搭配深度、当前采用深度与实测值）
-  tbody.innerHTML = b.strips.map((s, si) => s.holes.map((h, hi) => {
-    const sc = p.combos.find((c) => String(c.strip_id) === String(s.id));
-    const info = sc ? sc.holes.find((x) => String(x.hole_id) === String(h.id)) : null;
-    const key = `h${h.id}`;
-    const used = report && report.depths ? report.depths[key] : null;
-    const actual = h.actual_depth_mm;
-    return `
-      <tr class="${hi === 0 ? 'group-start' : ''}" data-hole-row="${h.id}">
-        <td class="name-cell">${esc(s.label || `挂条${s.seq || si + 1}`)}
-          <br><span class="face-tag ${s.face}" style="display:inline-block;margin-top:3px">${faceCn(s.face)}</span></td>
-        <td>孔${h.seq || hi + 1}</td>
-        <td>${fmt(h.x_mm, 0)} , ${fmt(h.y_mm, 0)}</td>
-        <td>Ø${fmt(h.diameter_mm, 1)}</td>
-        <td class="depth-a">${info ? fmt(info.std_depth_mm) : '—'}</td>
-        <td class="depth-b">${info ? fmt(info.deep_depth_mm) : '—'}</td>
-        <td class="depth-used">${used !== null && used !== undefined ? fmt(used) : '—'}</td>
-        <td>
-          <input class="actual-input" type="number" min="0" step="0.1" data-actual-input="${h.id}"
-                 value="${actual !== null && actual !== undefined ? actual : ''}" placeholder="未回填">
-          ${h.actual_updated_at ? `<div class="hint" style="margin-top:2px">已测 ${esc(h.actual_updated_at)}</div>` : ''}
-        </td>
-        <td>
-          <button type="button" class="btn btn-primary btn-mini btn-actual" data-hole="${h.id}">回填实测</button>
-          <div class="row-msg" data-row-msg="${h.id}"></div>
-        </td>
-      </tr>`;
-  }).join(''));
-
-  // 最薄处明细
-  if (report && report.points && report.points.length) {
-    const minRes = report.min_residual_mm;
-    critEl.innerHTML = report.points.map((pt, i) => {
-      const thinnest = Math.abs(Number(pt.residual_mm) - Number(minRes)) < 1e-6;
-      return `
-      <div class="crit-item ${thinnest ? 'thinnest' : ''}">
-        <span class="crit-kind ${pt.kind}">${pt.kind_cn}</span>
-        <div>
-          <div class="crit-label">${esc(pt.label)}${thinnest ? '<span class="crit-flag">最薄处</span>' : ''}</div>
-          <div class="crit-formula">${esc(pt.formula)}</div>
-        </div>
-        <span class="crit-res">${fmt(pt.residual_mm, 2)} mm</span>
-      </div>`;
-    }).join('');
+      <div class="summary-line">翻面挪动：<b>${sm.moves} 根</b> ${sm.moved_battens.length ? `（${sm.moved_battens.join('、')}）` : '— 两根都不用挪'} ｜ 合计可钻 <b>${sm.total_drillable}</b> 孔（余孔口径）</div>`;
   } else {
-    critEl.innerHTML = '<p class="muted">当前版本没有可计算的余厚点。</p>';
+    maxEl.innerHTML = `<div class="alert alert-error"><b>方案一摆不成</b><ul class="diag">${sm.diagnostics.map((d) => `<li>${esc(d)}</li>`).join('')}</ul></div>`;
   }
 
-  hint.textContent = isPreview
-    ? '当前为手动勾选的预览结果（未落库）；点击「恢复系统最优选组」回到优化器推荐。'
-    : '单选某根挂条的 A/B 搭配可即时预览整板最薄余厚；最终推荐以服务端枚举选优为准。';
-}
-
-async function onChoiceChange(stripId, idx) {
-  if (!state.detail) return;
-  state.viewChoice[String(stripId)] = idx;
-  state.preview = true;
-  try {
-    const data = await api(`/api/boards/${state.detail.id}/evaluate`, {
-      method: 'POST',
-      body: { choices: state.viewChoice },
-    });
-    state.viewReport = data.report;
-    renderPlan();
-  } catch (err) {
-    toast(err.message, 'error');
+  $('fixedMeta').textContent = sf.feasible
+    ? `两根垫条翻面不挪 · 两面合计 ${sf.total_drillable} 孔`
+    : '该方案摆不成';
+  if (sf.feasible) {
+    fixEl.innerHTML = `
+      <div class="pos-grid fixed-pos">
+        <div><span>左垫条左缘（两面相同）</span><b>${fmt(sf.left_edge_mm, 2)} mm</b></div>
+        <div><span>右垫条左缘（两面相同）</span><b>${fmt(sf.right_edge_mm, 2)} mm</b></div>
+        <div><span>内沿开口</span><b>${fmt(sf.inner_left_mm, 2)} ~ ${fmt(sf.inner_right_mm, 2)} mm</b></div>
+        <div><span>翻面挪动</span><b class="big">0 根</b></div>
+      </div>
+      <div class="rounds-two">
+        <div class="round"><h4>正面朝上可钻 ${sf.faces.front.drillable_count} 孔</h4>
+          <p class="holes-line">孔号：<b>${holesText(sf.faces.front.drillable_holes)}</b></p></div>
+        <div class="round"><h4>背面朝上可钻 ${sf.faces.back.drillable_count} 孔</h4>
+          <p class="holes-line">孔号：<b>${holesText(sf.faces.back.drillable_holes)}</b></p></div>
+      </div>
+      <div class="summary-line">翻面两根都不挪 ｜ 两面合计可钻 <b>${sf.total_drillable}</b> 孔</div>`;
+  } else {
+    fixEl.innerHTML = `<div class="alert alert-error"><b>方案二摆不成</b><ul class="diag">${sf.diagnostics.map((d) => `<li>${esc(d)}</li>`).join('')}</ul></div>`;
   }
 }
 
-/* ------------------------------------------------------------ 实测回填 */
-async function backfillActual(holeId, inputEl) {
+/* ------------------------------------------------------------ 孔表 + 实钻 */
+function renderHoleTable(b) {
+  const tbody = $('holeTableBody');
+  tbody.innerHTML = b.holes.map((h) => {
+    const r = h.diameter_mm / 2;
+    return `
+    <tr data-hole-row="${h.id}" class="${h.drilled ? 'drilled-row' : ''}">
+      <td><span class="face-tag ${h.face}">${faceCn(h.face)}</span></td>
+      <td><b>#${h.seq}</b></td>
+      <td>${fmt(h.x_mm, 1)}</td>
+      <td>${fmt(h.y_mm, 1)}</td>
+      <td>Ø${fmt(h.diameter_mm, 1)}</td>
+      <td>${fmt(h.x_mm - r, 1)} ~ ${fmt(h.x_mm + r, 1)}</td>
+      <td>${h.drilled
+        ? `<span class="badge badge-retired">已实钻${h.drilled_at ? ' · ' + esc(h.drilled_at) : ''}</span>`
+        : '<span class="badge badge-active">待钻</span>'}</td>
+      <td>${h.drilled
+        ? '<span class="muted">已计入余孔剔除</span>'
+        : `<button type="button" class="btn btn-primary btn-mini btn-drill" data-hole="${h.id}">登记实钻</button>
+           <div class="row-msg" data-row-msg="${h.id}"></div>`}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function markDrilled(holeId, btn) {
   const msgEl = document.querySelector(`[data-row-msg="${holeId}"]`);
   if (msgEl) msgEl.textContent = '';
-  const raw = inputEl.value.trim();
-  const depth = Number(raw);
-  if (raw === '' || !Number.isFinite(depth) || depth <= 0) {
-    if (msgEl) msgEl.textContent = '请输入大于 0 的实钻深度（mm）';
-    return;
-  }
-  const btn = document.querySelector(`.btn-actual[data-hole="${holeId}"]`);
   if (btn) btn.disabled = true;
   try {
-    const data = await api(`/api/holes/${holeId}/actual`, {
-      method: 'POST', body: { depth_mm: depth },
-    });
-    if (data.feasible) {
-      toast('实测已保存，旧表已停用并完成重排', 'ok');
-    } else {
-      toast('实测已保存，但新方案排不出，请查看红色提示', 'error');
-    }
-    await openBoard(state.detail.id);
+    const data = await api(`/api/holes/${holeId}/drilled`, { method: 'POST', body: {} });
+    toast(data.already_drilled ? '该孔此前已登记实钻' : '实钻已登记，两套摆法已按余孔刷新', 'ok');
+    await openWorkbench(state.detail.id);
+    await loadWorkbenches();
   } catch (err) {
-    if (err.data && err.data.code === 'ACTUAL_NOT_DEEPER') {
-      if (msgEl) msgEl.textContent = err.data.error;
-      toast(err.data.error, 'error');
-    } else {
-      if (msgEl) msgEl.textContent = err.message;
-      toast(err.message, 'error');
-    }
+    if (msgEl) msgEl.textContent = err.message;
+    toast(err.message, 'error');
     if (btn) btn.disabled = false;
   }
 }
@@ -566,27 +444,24 @@ function renderHistory(plans) {
         <span class="badge badge-${p.status}">v${p.version} · ${STATUS_CN[p.status] || p.status}</span>
         <b>${esc(SOURCE_CN[p.source] || p.source)}</b>
         <span class="hint">${esc(p.created_at)}</span>
-        ${p.min_residual_mm !== null && p.min_residual_mm !== undefined
-          ? `<span>最薄余厚 <b>${fmt(p.min_residual_mm, 2)}</b> mm</span>` : ''}
+        ${p.max_total !== null && p.max_total !== undefined
+          ? `<span>方案一合计 <b>${p.max_total}</b> 孔（挪 ${p.max_moves ?? '—'}）</span>` : ''}
+        ${p.fixed_total !== null && p.fixed_total !== undefined
+          ? `<span>不挪合计 <b>${p.fixed_total}</b> 孔</span>` : ''}
         ${p.retired_reason ? `<span class="hint">｜${esc(RETIRE_REASON_CN[p.retired_reason] || p.retired_reason)}</span>` : ''}
         <div class="history-msg">${esc(p.message || '')}</div>
       </div>
-      <button type="button" class="btn btn-outline btn-mini">查看该表</button>
+      <button type="button" class="btn btn-outline btn-mini">查看该版</button>
     </div>`).join('');
 }
 
 function renderAudits(audits) {
   const el = $('auditList');
-  if (!audits.length) { el.innerHTML = '<p class="muted">还没有回填实钻深度。</p>'; return; }
+  if (!audits.length) { el.innerHTML = '<p class="muted">还没有实钻登记。</p>'; return; }
   el.innerHTML = audits.map((a) => `
     <div class="audit-item">
-      <div>
-        <span class="audit-depth">${fmt(a.depth_mm, 2)} mm</span> 已回填
-        ｜${esc(a.strip_label || '挂条')} · ${faceCn(a.face)}孔${a.hole_seq}
-        ${a.old_depth_mm !== null && a.old_depth_mm !== undefined
-          ? `<span class="audit-old">原记录 ${fmt(a.old_depth_mm, 2)} mm</span>` : '<span class="hint">首次记录</span>'}
-        <span class="hint">｜${esc(a.created_at)}</span>
-      </div>
+      <span class="audit-depth">${faceCn(a.face)}孔 #${a.hole_seq}</span> 登记实钻
+      <span class="hint">｜${esc(a.created_at)}</span>
     </div>`).join('');
 }
 
@@ -594,85 +469,90 @@ async function viewPlan(planId) {
   try {
     const data = await api(`/api/plans/${planId}`);
     const p = data.plan;
+    const r = p.result || {};
     $('modalTitle').textContent = `方案 v${p.version} · ${STATUS_CN[p.status] || p.status}（${SOURCE_CN[p.source] || p.source}）`;
     let html = `<div class="alert alert-${p.status === 'infeasible' ? 'error' : 'ok'}">${esc(p.message || '')}</div>`;
-    (p.combos || []).forEach((sc) => {
-      const chosenIdx = Number((p.choice || {})[String(sc.strip_id)] ?? 0);
-      html += `<h4>${esc(sc.label)} · ${faceCn(sc.face)}（快照选组：搭配 ${chosenIdx === 1 ? 'B 加深' : 'A 稳妥'}）</h4>
-        <table class="mini-table"><thead><tr><th>孔</th><th>X (mm)</th><th>Y (mm)</th><th>孔径</th><th>搭配A限深</th><th>搭配B限深</th><th>快照采用</th></tr></thead><tbody>`;
-      sc.holes.forEach((h) => {
-        html += `<tr><td>孔${h.seq}</td><td>${fmt(h.x_mm, 0)}</td><td>${fmt(h.y_mm, 0)}</td>
-          <td>Ø${fmt(h.diameter_mm, 1)}</td><td>${fmt(h.std_depth_mm)}</td><td>${fmt(h.deep_depth_mm)}</td>
-          <td><b>${fmt(sc.combos[chosenIdx].depths[h.key])}</b></td></tr>`;
-      });
-      html += '</tbody></table>';
-    });
-    if (p.report && p.report.points) {
-      html += '<h4>该表余厚明细（前 40 条）</h4><table class="mini-table"><thead><tr><th>类型</th><th>位置</th><th>算式</th><th>余厚 mm</th></tr></thead><tbody>';
-      p.report.points.slice(0, 40).forEach((pt) => {
-        html += `<tr><td>${esc(pt.kind_cn)}</td><td style="text-align:left">${esc(pt.label)}</td>
-          <td>${esc(pt.formula)}</td><td><b>${fmt(pt.residual_mm, 2)}</b></td></tr>`;
-      });
-      html += '</tbody></table>';
+    const sm = r.scheme_max_each, sf = r.scheme_fixed;
+    if (sm) {
+      html += `<h4>方案一 · 两面各钻最多</h4>`;
+      if (sm.feasible) {
+        html += `<table class="mini-table"><thead><tr><th>朝上的面</th><th>左垫条左缘</th><th>右垫条左缘</th><th>可钻孔号</th><th>孔数</th></tr></thead><tbody>`;
+        ['front', 'back'].forEach((f) => {
+          const rd = sm.rounds[f];
+          html += `<tr><td>${faceCn(f)}</td><td>${fmt(rd.left_edge_mm, 2)}</td><td>${fmt(rd.right_edge_mm, 2)}</td>
+            <td>${holesText(rd.drillable_holes)}</td><td>${rd.drillable_count}</td></tr>`;
+        });
+        html += `</tbody></table><p class="hint">翻面挪 ${sm.moves} 根（${(sm.moved_battens || []).join('、') || '无'}），合计 ${sm.total_drillable} 孔</p>`;
+      } else html += `<ul class="diag">${sm.diagnostics.map((d) => `<li>${esc(d)}</li>`).join('')}</ul>`;
     }
-    if (p.diagnostics && p.diagnostics.length) {
-      html += `<h4>无解原因</h4><ul>${p.diagnostics.map((d) => `<li>${esc(d)}</li>`).join('')}</ul>`;
+    if (sf) {
+      html += `<h4>方案二 · 翻面不挪</h4>`;
+      if (sf.feasible) {
+        html += `<table class="mini-table"><thead><tr><th>左垫条左缘</th><th>右垫条左缘</th><th>正面孔号</th><th>背面孔号</th><th>合计</th></tr></thead><tbody>
+          <tr><td>${fmt(sf.left_edge_mm, 2)}</td><td>${fmt(sf.right_edge_mm, 2)}</td>
+          <td>${holesText(sf.faces.front.drillable_holes)}</td><td>${holesText(sf.faces.back.drillable_holes)}</td>
+          <td>${sf.total_drillable}</td></tr></tbody></table>`;
+      } else html += `<ul class="diag">${sf.diagnostics.map((d) => `<li>${esc(d)}</li>`).join('')}</ul>`;
     }
     $('modalBody').innerHTML = html;
     $('planModal').hidden = false;
   } catch (err) { toast(err.message, 'error'); }
 }
 
-/* ================================================================ 事件绑定 */
+/* ================================================================ 事件 */
 function wireEvents() {
-  $('btnAddStrip').addEventListener('click', () => addStrip());
+  $('btnAddHw').addEventListener('click', () => addHwRow());
+  $('btnAddHole').addEventListener('click', () => addHoleRow());
   $('btnResetForm').addEventListener('click', resetForm);
   $('btnFillDemo').addEventListener('click', () => { fillForm(DEMO_PAYLOAD); toast('已填入示例数据，可修改后保存'); });
-  $('boardForm').addEventListener('submit', async (e) => {
+
+  function segHandler(root) {
+    root.addEventListener('click', (e) => {
+      const segBtn = e.target.closest('.seg button');
+      if (!segBtn) return;
+      const card = e.target.closest('.range-card');
+      card.dataset.face = segBtn.dataset.face;
+      card.classList.remove('front', 'back');
+      card.classList.add(segBtn.dataset.face);
+      card.querySelectorAll('.seg button').forEach((bb) => {
+        bb.classList.toggle('active-front', bb.dataset.face === 'front' && bb === segBtn);
+        bb.classList.toggle('active-back', bb.dataset.face === 'back' && bb === segBtn);
+      });
+    });
+    root.addEventListener('click', (e) => {
+      if (e.target.closest('.btn-remove')) { e.target.closest('.range-card').remove(); recount(); }
+    });
+  }
+  segHandler($('hwEditor'));
+  segHandler($('holeEditor'));
+
+  $('wbForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const payload = collectForm();
     if (!payload) return;
     const btn = e.target.querySelector('button[type="submit"]');
     btn.disabled = true;
     try {
-      const data = await api('/api/boards', { method: 'POST', body: payload });
-      toast('展板已保存，限深方案已生成', 'ok');
-      await loadBoards(data.board.id);
+      const data = await api('/api/workbenches', { method: 'POST', body: payload });
+      toast('工作台已保存，两套摆法已计算', 'ok');
+      await loadWorkbenches(data.workbench.id);
     } catch (err) {
       setFormErrors(err.data && err.data.errors ? err.data.errors : [err.message]);
     } finally { btn.disabled = false; }
   });
 
-  $('stripEditor').addEventListener('click', (e) => {
-    const segBtn = e.target.closest('.seg button');
-    if (segBtn) {
-      const card = e.target.closest('.strip-card');
-      card.dataset.face = segBtn.dataset.face;
-      card.classList.remove('front', 'back');
-      card.classList.add(segBtn.dataset.face);
-      card.querySelectorAll('.seg button').forEach((b) => {
-        b.classList.toggle('active-front', b.dataset.face === 'front' && b === segBtn);
-        b.classList.toggle('active-back', b.dataset.face === 'back' && b === segBtn);
-      });
-      return;
-    }
-    const rm = e.target.closest('.btn-remove-strip');
-    if (rm) { rm.closest('.strip-card').remove(); renumberStrips(); }
-  });
-
-  $('boardList').addEventListener('click', (e) => {
+  $('wbList').addEventListener('click', (e) => {
     const item = e.target.closest('.board-item');
-    if (item) openBoard(Number(item.dataset.board));
+    if (item) openWorkbench(Number(item.dataset.wb));
   });
-  $('btnRefreshBoards').addEventListener('click', () => loadBoards());
+  $('btnRefreshWb').addEventListener('click', () => loadWorkbenches());
 
   $('btnDemo').addEventListener('click', async () => {
-    const btn = $('btnDemo');
-    btn.disabled = true;
+    const btn = $('btnDemo'); btn.disabled = true;
     try {
-      const data = await api('/api/demo/boards', { method: 'POST' });
-      toast('演示展板已创建：4 根挂条 / 8 孔，含正反投影重叠', 'ok');
-      await loadBoards(data.board.id);
+      const data = await api('/api/demo/workbenches', { method: 'POST' });
+      toast('演示工作台已创建：方案一 8 孔 / 挪 1 根，方案二不挪 7 孔', 'ok');
+      await loadWorkbenches(data.workbench.id);
     } catch (err) { toast(err.message, 'error'); }
     finally { btn.disabled = false; }
   });
@@ -681,53 +561,30 @@ function wireEvents() {
     if (!state.detail) return;
     const btn = $('btnRegen'); btn.disabled = true;
     try {
-      const data = await api(`/api/boards/${state.detail.id}/plans`, { method: 'POST' });
-      renderDetail(data.board);
-      await loadBoards();
-      toast(data.feasible ? '已按当前数据重新枚举选优' : '重排完成，但无可行方案', data.feasible ? 'ok' : 'error');
+      const data = await api(`/api/workbenches/${state.detail.id}/plans`, { method: 'POST' });
+      renderDetail(data.workbench);
+      await loadWorkbenches();
+      toast('已按当前余孔重新计算两套摆法', 'ok');
     } catch (err) { toast(err.message, 'error'); }
     finally { btn.disabled = false; }
   });
 
-  $('btnRestoreBest').addEventListener('click', () => {
+  $('btnDeleteWb').addEventListener('click', async () => {
     if (!state.detail) return;
-    state.viewChoice = { ...(state.plan.choice || {}) };
-    state.viewReport = state.plan.report;
-    state.preview = false;
-    renderPlan();
-    toast('已恢复服务端枚举的最优选组');
-  });
-
-  $('btnDeleteBoard').addEventListener('click', async () => {
-    if (!state.detail) return;
-    if (!window.confirm(`确定删除「${state.detail.name}」及其全部孔位、实测记录与方案版本？此操作不可恢复。`)) return;
+    if (!window.confirm(`确定删除「${state.detail.name}」及其全部五金、孔位与方案版本？此操作不可恢复。`)) return;
     try {
-      await api(`/api/boards/${state.detail.id}`, { method: 'DELETE' });
+      await api(`/api/workbenches/${state.detail.id}`, { method: 'DELETE' });
       state.detail = null; state.plan = null;
       $('workspace').hidden = true;
       $('emptyState').hidden = false;
-      await loadBoards();
-      toast('展板已删除');
+      await loadWorkbenches();
+      toast('工作台已删除');
     } catch (err) { toast(err.message, 'error'); }
   });
 
-  $('stripChoices').addEventListener('change', (e) => {
-    const radio = e.target.closest('input[type="radio"][data-strip]');
-    if (radio) onChoiceChange(radio.dataset.strip, Number(radio.dataset.idx));
-  });
-
   $('holeTableBody').addEventListener('click', (e) => {
-    const btn = e.target.closest('.btn-actual');
-    if (btn) {
-      const id = btn.dataset.hole;
-      const input = document.querySelector(`[data-actual-input="${id}"]`);
-      backfillActual(id, input);
-    }
-  });
-  $('holeTableBody').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && e.target.matches('.actual-input')) {
-      backfillActual(e.target.dataset.actualInput, e.target);
-    }
+    const btn = e.target.closest('.btn-drill');
+    if (btn) markDrilled(Number(btn.dataset.hole), btn);
   });
 
   $('planHistory').addEventListener('click', (e) => {
@@ -757,9 +614,8 @@ async function init() {
   wireEvents();
   resetForm();
   checkHealth();
-  await loadBoards();
-  const bid = new URLSearchParams(location.search).get('board');
-  if (bid) await openBoard(Number(bid));
+  await loadWorkbenches();
+  const bid = new URLSearchParams(location.search).get('wb');
+  if (bid) await openWorkbench(Number(bid));
 }
-
 init();
